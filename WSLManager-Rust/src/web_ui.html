@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>WSL Manager — Web Control</title>
+<style>
+  :root {
+    --bg: #191816;
+    --surface: #141311;
+    --card: #211f1c;
+    --card-hover: #292622;
+    --subtle: #2b2824;
+    --border: #322f2a;
+    --text: #f4f1ea;
+    --muted: #9e978b;
+    --accent: #d97757;
+    --accent-soft: rgba(217, 119, 87, 0.16);
+    --green: #79b880;
+    --green-soft: rgba(121, 184, 128, 0.16);
+    --amber: #dfb063;
+    --amber-soft: rgba(223, 176, 99, 0.16);
+    --red: #df6b63;
+    --red-soft: rgba(223, 107, 99, 0.16);
+    --cyan: #83b4c4;
+    --mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    --sans: "Pretendard", "Segoe UI Variable", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px; line-height: 1.5;
+  }
+  .mono { font-family: var(--mono); }
+  .hidden { display: none !important; }
+
+  /* Login Overlay */
+  #loginView {
+    min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .login-card {
+    width: 100%; max-width: 420px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 28px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+  .spark {
+    width: 30px; height: 30px; border-radius: 7px; background: var(--accent-soft);
+    border: 1px solid rgba(217,119,87,0.35); color: var(--accent);
+    display: inline-flex; align-items: center; justify-content: center; font-size: 16px;
+  }
+
+  /* App Shell */
+  header {
+    position: sticky; top: 0; z-index: 20; background: var(--surface);
+    border-bottom: 1px solid var(--border); padding: 12px 20px;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  nav {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 20px;
+    background: var(--surface); border-bottom: 1px solid var(--border);
+  }
+  .tab-btn {
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+    padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 12.5px; font-weight: 600;
+  }
+  .tab-btn.active {
+    background: var(--subtle); color: var(--text); border-color: var(--border);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  main { max-width: 1240px; margin: 0 auto; padding: 18px 20px 60px; }
+
+  /* Controls */
+  input, select, textarea {
+    background: var(--surface); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px 10px; font-size: 12.5px; outline: none;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  button {
+    background: var(--subtle); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 11px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: opacity .15s;
+  }
+  button:hover { opacity: 0.88; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-accent { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-green { background: var(--green-soft); border-color: rgba(121,184,128,.35); color: var(--green); }
+  .btn-red { background: var(--red-soft); border-color: rgba(223,107,99,.35); color: var(--red); }
+  .btn-amber { background: var(--amber-soft); border-color: rgba(223,176,99,.35); color: var(--amber); }
+
+  /* Cards & Grid */
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+  .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-left: 6px; font-weight: 400; }
+
+  .card-hdr {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--border);
+  }
+  .card-title { font-weight: 700; font-size: 13.5px; display: flex; align-items: center; gap: 8px; }
+  .row-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
+  tr:last-child td { border-bottom: none; }
+  .table-wrap { overflow-x: auto; }
+
+  .pill {
+    display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600;
+  }
+  .pill-ok { background: var(--green-soft); color: var(--green); }
+  .pill-off { background: var(--subtle); color: var(--muted); }
+  .pill-err { background: var(--red-soft); color: var(--red); }
+  .pill-accent { background: var(--accent-soft); color: var(--accent); }
+
+  pre.terminal {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    padding: 12px; margin: 10px 0 0; font-family: var(--mono); font-size: 12px;
+    white-space: pre-wrap; word-break: break-all; max-height: 360px; overflow-y: auto;
+    color: #ece7dc;
+  }
+  #toast {
+    position: fixed; right: 18px; bottom: 18px; z-index: 99; max-width: 420px;
+    background: var(--card); border: 1px solid var(--accent); border-radius: 8px;
+    padding: 10px 14px; box-shadow: 0 8px 24px rgba(0,0,0,0.4); font-size: 12.5px;
+  }
+</style>
+</head>
+<body>
+
+<div id="loginView">
+  <div class="login-card">
+    <div class="brand">
+      <span class="spark">✦</span>
+      <span class="mono">wsl-manager · web</span>
+    </div>
+    <p style="color:var(--muted); margin:12px 0 18px; font-size:12.5px;">
+      WSL Manager의 <strong>멀티 PC 관리</strong> 탭에서 확인한 보안 토큰을 입력하거나
+      <strong>웹 접속 링크</strong>로 접속하세요.
+    </p>
+    <div style="display:flex; flex-direction:column; gap:10px;">
+      <input id="tokenInput" type="password" class="mono" placeholder="보안 토큰 (Bearer Token)" autocomplete="off" />
+      <button class="btn-accent" onclick="doLogin()">대시보드 연결</button>
+      <div id="loginErr" style="color:var(--red); font-size:12px;"></div>
+    </div>
+  </div>
+</div>
+
+<div id="appView" class="hidden">
+  <header>
+    <div class="brand">
+      <span class="spark">✦</span>
+      <span class="mono" id="hdrHost">wsl-manager</span>
+      <span class="pill pill-ok mono" id="hdrIp">connecting...</span>
+    </div>
+    <div class="row-actions">
+      <select id="distroSelect" onchange="onDistroChange()"></select>
+      <button onclick="refreshAll()">새로고침</button>
+      <button class="btn-amber" onclick="wslAction('drop_cache_all','')">전체 캐시정리</button>
+      <button class="btn-red" onclick="if(confirm('모든 WSL을 종료하시겠습니까?')) wslAction('shutdown','')">전체 WSL 종료</button>
+      <button onclick="logout()">로그아웃</button>
+    </div>
+  </header>
+
+  <nav>
+    <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">대시보드 · WSL</button>
+    <button class="tab-btn" data-tab="docker" onclick="switchTab('docker')">Docker</button>
+    <button class="tab-btn" data-tab="ports" onclick="switchTab('ports')">열린 포트 · Kill</button>
+    <button class="tab-btn" data-tab="services" onclick="switchTab('services')">systemd 서비스</button>
+    <button class="tab-btn" data-tab="exec" onclick="switchTab('exec')">원격 명령</button>
+    <button class="tab-btn" data-tab="cluster" onclick="switchTab('cluster')">멀티 PC 클러스터</button>
+  </nav>
+
+  <main>
+    <!-- TAB: OVERVIEW -->
+    <section id="tab-overview">
+      <div class="kpi-grid">
+        <div class="card">
+          <div class="kpi-label mono">CPU</div>
+          <div class="kpi-val mono" style="color:var(--accent)" id="kpiCpu">0.0%</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label mono">RAM</div>
+          <div class="kpi-val mono" style="color:var(--green)">
+            <span id="kpiRam">0.0%</span><span class="kpi-sub" id="kpiRamSub">(0.0 / 0.0 GB)</span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="kpi-label mono">DISK</div>
+          <div class="kpi-val mono" style="color:var(--amber)">
+            <span id="kpiDisk">0.0 GB</span><span class="kpi-sub" id="kpiFreeSub">(여유 0 GB)</span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="kpi-label mono">WSL / DOCKER</div>
+          <div class="kpi-val mono">
+            <span id="kpiWsl">0/0</span><span class="kpi-sub" id="kpiDkSub">Docker 0/0</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> 설치된 WSL 배포판</div>
+          <span class="mono" style="color:var(--muted); font-size:11.5px;" id="sshHint"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>상태</th><th>배포판</th><th>내부 IP</th><th>VHDX 용량</th><th>제어</th></tr>
+            </thead>
+            <tbody id="distroBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: DOCKER -->
+    <section id="tab-docker" class="hidden">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> Docker 컨테이너</div>
+          <button onclick="loadDocker()">컨테이너 새로고침</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>상태</th><th>이름</th><th>프로젝트</th><th>이미지</th><th>포트</th><th>제어</th></tr>
+            </thead>
+            <tbody id="dockerBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: PORTS -->
+    <section id="tab-ports" class="hidden">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> 열린 TCP 포트 &amp; 점유 프로세스</div>
+          <button onclick="loadPorts()">포트 새로고침</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>포트</th><th>바인드</th><th>프로세스</th><th>PID</th><th>제어</th></tr>
+            </thead>
+            <tbody id="portsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: SERVICES -->
+    <section id="tab-services" class="hidden">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> systemd 서비스</div>
+          <div class="row-actions">
+            <label style="font-size:12px; color:var(--muted); cursor:pointer;">
+              <input type="checkbox" id="svcFilter" checked onchange="renderServices()" /> 주요/실행 중만
+            </label>
+            <button onclick="loadServices()">새로고침</button>
+          </div>
+        </div>
+        <div id="svcErr" style="color:var(--amber); font-size:12px; margin-bottom:8px;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>서비스 유닛</th><th>상태</th><th>설명</th><th>제어</th></tr>
+            </thead>
+            <tbody id="svcBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: EXEC -->
+    <section id="tab-exec" class="hidden">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> 원격 리눅스 명령 실행</div>
+          <div class="row-actions">
+            <button onclick="runPreset('df -h')">df -h</button>
+            <button onclick="runPreset('free -h')">free -h</button>
+            <button onclick="runPreset('uptime && whoami')">uptime</button>
+            <button onclick="runPreset('docker ps --format \"table {{.Names}}\\t{{.Status}}\\t{{.Ports}}\"')">docker ps</button>
+          </div>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+          <input id="execInput" class="mono" style="flex:1; min-width:220px;" value="uname -a && df -h /" onkeydown="if(event.key==='Enter') runExec()" />
+          <label style="font-size:12px; color:var(--muted); cursor:pointer;">
+            <input type="checkbox" id="execRoot" /> root
+          </label>
+          <button class="btn-accent" onclick="runExec()">실행</button>
+        </div>
+        <pre class="terminal" id="execOut">명령을 입력하고 [실행]을 누르세요.</pre>
+      </div>
+    </section>
+
+    <!-- TAB: MULTI-PC CLUSTER -->
+    <section id="tab-cluster" class="hidden">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> 연결된 Windows PC 클러스터</div>
+          <div class="row-actions">
+            <button onclick="loadCluster()">전체 PC 새로고침</button>
+            <button class="btn-amber" onclick="clusterBroadcast('drop_cache_all')">전체 PC 캐시정리</button>
+            <button class="btn-red" onclick="if(confirm('등록된 모든 PC의 WSL을 종료하시겠습니까?')) clusterBroadcast('shutdown')">전체 PC WSL종료</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>상태</th><th>PC 이름</th><th>주소</th><th>CPU</th><th>RAM</th><th>디스크</th><th>WSL</th><th>Docker</th><th>원격 제어</th></tr>
+            </thead>
+            <tbody id="clusterBody"></tbody>
+          </table>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:14px;">
+          <input id="clusterCmd" class="mono" style="flex:1; min-width:220px;" value="hostname && uptime" />
+          <button class="btn-accent" onclick="clusterBroadcastExec()">전체 PC 동시 명령 실행</button>
+        </div>
+        <pre class="terminal hidden" id="clusterOut"></pre>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<script>
+let TOKEN = "";
+let CUR_TAB = "overview";
+let LAST_SNAP = null;
+let ALL_SVCS = [];
+let POLL_TIMER = null;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+}
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.classList.add("hidden"), 4200);
+}
+
+async function api(path, method = "GET", body = null) {
+  const opts = { method, headers: { "Authorization": "Bearer " + TOKEN } };
+  if (body !== null) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { data = { message: text }; }
+  if (!res.ok) throw new Error(data?.message || ("HTTP " + res.status));
+  return data;
+}
+
+function selectedDistro() {
+  return document.getElementById("distroSelect").value || "";
+}
+
+async function doLogin(silentToken) {
+  const inp = document.getElementById("tokenInput");
+  const cand = (silentToken || inp.value || "").trim();
+  const errEl = document.getElementById("loginErr");
+  errEl.textContent = "";
+  if (!cand) { errEl.textContent = "보안 토큰을 입력하세요."; return; }
+  TOKEN = cand;
+  try {
+    const snap = await api("/api/status");
+    localStorage.setItem("wslm_web_token", TOKEN);
+    document.getElementById("loginView").classList.add("hidden");
+    document.getElementById("appView").classList.remove("hidden");
+    renderOverview(snap);
+    startPolling();
+  } catch (e) {
+    TOKEN = "";
+    localStorage.removeItem("wslm_web_token");
+    errEl.textContent = "연결 실패: " + e.message;
+  }
+}
+
+function logout() {
+  clearInterval(POLL_TIMER);
+  TOKEN = "";
+  localStorage.removeItem("wslm_web_token");
+  document.getElementById("appView").classList.add("hidden");
+  document.getElementById("loginView").classList.remove("hidden");
+}
+
+function startPolling() {
+  clearInterval(POLL_TIMER);
+  POLL_TIMER = setInterval(() => {
+    if (CUR_TAB === "overview") loadOverview();
+  }, 5000);
+}
+
+function switchTab(tab) {
+  CUR_TAB = tab;
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll("main > section").forEach(s => s.classList.add("hidden"));
+  document.getElementById("tab-" + tab).classList.remove("hidden");
+  if (tab === "overview") loadOverview();
+  if (tab === "docker") loadDocker();
+  if (tab === "ports") loadPorts();
+  if (tab === "services") loadServices();
+  if (tab === "cluster") loadCluster();
+}
+
+function onDistroChange() {
+  if (CUR_TAB === "docker") loadDocker();
+  if (CUR_TAB === "ports") loadPorts();
+  if (CUR_TAB === "services") loadServices();
+}
+
+async function refreshAll() {
+  await loadOverview();
+  if (CUR_TAB === "docker") await loadDocker();
+  if (CUR_TAB === "ports") await loadPorts();
+  if (CUR_TAB === "services") await loadServices();
+  if (CUR_TAB === "cluster") await loadCluster();
+  toast("상태를 새로고침했습니다.");
+}
+
+async function loadOverview() {
+  try {
+    const snap = await api("/api/status");
+    renderOverview(snap);
+  } catch (e) { toast("조회 오류: " + e.message); }
+}
+
+function renderOverview(s) {
+  LAST_SNAP = s;
+  document.getElementById("hdrHost").textContent = s.hostname || "wsl-manager";
+  const ipLabel = s.tailscaleIp ? `${s.lanIp} · TS ${s.tailscaleIp}` : s.lanIp;
+  document.getElementById("hdrIp").textContent = ipLabel;
+
+  document.getElementById("kpiCpu").textContent = Number(s.cpuPercent).toFixed(1) + "%";
+  document.getElementById("kpiRam").textContent = Number(s.ramPercent).toFixed(1) + "%";
+  document.getElementById("kpiRamSub").textContent = `(${Number(s.ramUsedGb).toFixed(1)} / ${Number(s.ramLimitGb).toFixed(1)} GB)`;
+  document.getElementById("kpiDisk").textContent = Number(s.diskVhdxGb).toFixed(1) + " GB";
+  document.getElementById("kpiFreeSub").textContent = `(C: 여유 ${Number(s.hostFreeGb).toFixed(0)} GB)`;
+
+  const running = (s.distros || []).filter(d => d.isRunning).length;
+  document.getElementById("kpiWsl").textContent = `${running}/${(s.distros || []).length}`;
+  document.getElementById("kpiDkSub").textContent = `Docker ${s.dockerRunning}/${s.dockerTotal}`;
+
+  const sshHost = s.tailscaleIp || s.lanIp;
+  const sshUser = s.sshUser || "ubuntu";
+  document.getElementById("sshHint").textContent = `ssh ${sshUser}@${sshHost} -p ${s.sshPort || 2222}`;
+
+  const sel = document.getElementById("distroSelect");
+  const prev = sel.value;
+  sel.innerHTML = (s.distros || []).map(d =>
+    `<option value="${esc(d.name)}">${esc(d.name)} ${d.isRunning ? "●" : "○"}</option>`
+  ).join("");
+  if (prev && (s.distros || []).some(d => d.name === prev)) sel.value = prev;
+
+  const tbody = document.getElementById("distroBody");
+  tbody.innerHTML = (s.distros || []).map(d => `
+    <tr>
+      <td><span class="pill ${d.isRunning ? "pill-ok" : "pill-off"}">${d.isRunning ? "● 실행 중" : "○ 중지"}</span></td>
+      <td class="mono"><strong>${esc(d.name)}</strong> ${d.isDefault ? '<span class="pill pill-accent">기본</span>' : ""}</td>
+      <td class="mono">${esc(d.internalIp || "-")}</td>
+      <td class="mono">${Number(d.vhdxGb).toFixed(1)} GB</td>
+      <td class="row-actions">
+        ${d.isRunning
+          ? `<button class="btn-amber" onclick="wslAction('drop_cache','${esc(d.name)}')">캐시정리</button>
+             <button class="btn-red" onclick="wslAction('terminate','${esc(d.name)}')">종료</button>`
+          : `<button class="btn-green" onclick="wslAction('start','${esc(d.name)}')">시작</button>`}
+      </td>
+    </tr>
+  `).join("") || `<tr><td colspan="5" style="color:var(--muted)">설치된 배포판 없음</td></tr>`;
+}
+
+async function wslAction(action, distro) {
+  try {
+    const r = await api("/api/wsl/action", "POST", { action, distro });
+    toast(r.message);
+    await loadOverview();
+  } catch (e) { toast("오류: " + e.message); }
+}
+
+async function loadDocker() {
+  const tbody = document.getElementById("dockerBody");
+  tbody.innerHTML = `<tr><td colspan="6" style="color:var(--muted)">조회 중...</td></tr>`;
+  try {
+    const list = await api("/api/docker?distro=" + encodeURIComponent(selectedDistro()));
+    tbody.innerHTML = list.map(c => `
+      <tr>
+        <td><span class="pill ${c.isRunning ? "pill-ok" : "pill-off"}">${c.isRunning ? "● Up" : "○ " + esc(c.state)}</span></td>
+        <td class="mono"><strong>${esc(c.name)}</strong></td>
+        <td>${esc(c.project)}</td>
+        <td class="mono" style="color:var(--muted)">${esc(c.image)}</td>
+        <td class="mono">${esc(c.ports)}</td>
+        <td class="row-actions">
+          ${c.isRunning
+            ? `<button onclick="dockerAct('${esc(c.id)}','${esc(c.name)}','${esc(c.runtime)}',${c.useRoot},'restart')">재시작</button>
+               <button class="btn-red" onclick="dockerAct('${esc(c.id)}','${esc(c.name)}','${esc(c.runtime)}',${c.useRoot},'stop')">중지</button>`
+            : `<button class="btn-green" onclick="dockerAct('${esc(c.id)}','${esc(c.name)}','${esc(c.runtime)}',${c.useRoot},'start')">시작</button>`}
+        </td>
+      </tr>
+    `).join("") || `<tr><td colspan="6" style="color:var(--muted)">컨테이너 없음</td></tr>`;
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="6" style="color:var(--red)">${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function dockerAct(id, name, runtime, useRoot, action) {
+  try {
+    const r = await api("/api/docker/action", "POST", { distro: selectedDistro(), runtime, useRoot, action, id, name });
+    toast(r.message);
+    await loadDocker();
+  } catch (e) { toast("오류: " + e.message); }
+}
+
+async function loadPorts() {
+  const tbody = document.getElementById("portsBody");
+  tbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted)">조회 중...</td></tr>`;
+  try {
+    const list = await api("/api/ports?distro=" + encodeURIComponent(selectedDistro()));
+    tbody.innerHTML = list.map(p => `
+      <tr>
+        <td class="mono"><strong>:${p.port}</strong></td>
+        <td class="mono">${esc(p.bindAddr)}</td>
+        <td class="mono">${esc(p.processName)}</td>
+        <td class="mono">${p.pid || "-"}</td>
+        <td class="row-actions">
+          ${p.pid ? `<button onclick="killPort(${p.pid},false)">TERM</button>
+                     <button class="btn-red" onclick="if(confirm('PID ${p.pid} 강제 종료?')) killPort(${p.pid},true)">KILL -9</button>` : "-"}
+        </td>
+      </tr>
+    `).join("") || `<tr><td colspan="5" style="color:var(--muted)">열린 포트 없음</td></tr>`;
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="5" style="color:var(--red)">${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function killPort(pid, force) {
+  try {
+    const r = await api("/api/ports/kill", "POST", { distro: selectedDistro(), pid, force });
+    toast(r.message);
+    setTimeout(loadPorts, 400);
+  } catch (e) { toast("오류: " + e.message); }
+}
+
+async function loadServices() {
+  const errEl = document.getElementById("svcErr");
+  errEl.textContent = "";
+  try {
+    ALL_SVCS = await api("/api/services?distro=" + encodeURIComponent(selectedDistro()));
+    renderServices();
+  } catch (e) {
+    ALL_SVCS = [];
+    renderServices();
+    errEl.textContent = e.message;
+  }
+}
+
+function renderServices() {
+  const onlyImp = document.getElementById("svcFilter").checked;
+  const list = ALL_SVCS.filter(s => !onlyImp || s.activeState === "active" || s.important);
+  document.getElementById("svcBody").innerHTML = list.map(s => `
+    <tr>
+      <td class="mono"><strong>${esc(s.unit)}</strong></td>
+      <td><span class="pill ${s.activeState === "active" ? "pill-ok" : (s.activeState === "failed" ? "pill-err" : "pill-off")}">${esc(s.activeState)} (${esc(s.subState)})</span></td>
+      <td style="color:var(--muted)">${esc(s.description)}</td>
+      <td class="row-actions">
+        <button class="btn-green" onclick="svcAct('${esc(s.unit)}','start')">시작</button>
+        <button onclick="svcAct('${esc(s.unit)}','restart')">재시작</button>
+        <button class="btn-red" onclick="svcAct('${esc(s.unit)}','stop')">중지</button>
+      </td>
+    </tr>
+  `).join("") || `<tr><td colspan="4" style="color:var(--muted)">표시할 서비스 없음</td></tr>`;
+}
+
+async function svcAct(unit, action) {
+  try {
+    const r = await api("/api/services/action", "POST", { distro: selectedDistro(), unit, action });
+    toast(r.message);
+    await loadServices();
+  } catch (e) { toast("오류: " + e.message); }
+}
+
+function runPreset(cmd) {
+  document.getElementById("execInput").value = cmd;
+  runExec();
+}
+
+async function runExec() {
+  const command = document.getElementById("execInput").value.trim();
+  const asRoot = document.getElementById("execRoot").checked;
+  if (!command) return;
+  const out = document.getElementById("execOut");
+  out.textContent = "$ " + command + "\n실행 중...";
+  try {
+    const r = await api("/api/exec", "POST", { distro: selectedDistro(), command, asRoot });
+    out.textContent = r.output || r.message;
+  } catch (e) { out.textContent = "오류: " + e.message; }
+}
+
+async function loadCluster() {
+  const tbody = document.getElementById("clusterBody");
+  tbody.innerHTML = `<tr><td colspan="9" style="color:var(--muted)">클러스터 PC 상태 조회 중...</td></tr>`;
+  try {
+    const list = await api("/api/cluster/statuses");
+    tbody.innerHTML = list.map(n => {
+      if (!n.online) {
+        return `<tr>
+          <td><span class="pill pill-err">○ 오프라인</span></td>
+          <td class="mono"><strong>${esc(n.name)}</strong></td>
+          <td class="mono">${esc(n.host)}:${n.port}</td>
+          <td colspan="6" style="color:var(--muted)">${esc(n.error || "연결 불가")}</td>
+        </tr>`;
+      }
+      const s = n.snapshot;
+      const runD = (s.distros || []).filter(d => d.isRunning).map(d => d.name).join(", ") || "중지됨";
+      return `<tr>
+        <td><span class="pill pill-ok">● 온라인</span></td>
+        <td class="mono"><strong>${esc(s.hostname || n.name)}</strong></td>
+        <td class="mono">${esc(n.host)}:${n.port}</td>
+        <td class="mono">${Number(s.cpuPercent).toFixed(1)}%</td>
+        <td class="mono">${Number(s.ramPercent).toFixed(1)}% (${Number(s.ramUsedGb).toFixed(1)}G)</td>
+        <td class="mono">${Number(s.diskVhdxGb).toFixed(1)}G / 여유 ${Number(s.hostFreeGb).toFixed(0)}G</td>
+        <td class="mono">${esc(runD)}</td>
+        <td class="mono">${s.dockerRunning}/${s.dockerTotal}</td>
+        <td class="row-actions">
+          <button class="btn-amber" onclick="clusterNodeAct('${esc(n.id)}','drop_cache_all')">캐시</button>
+          <button class="btn-red" onclick="if(confirm('${esc(n.name)} WSL 전체 종료?')) clusterNodeAct('${esc(n.id)}','shutdown')">종료</button>
+        </td>
+      </tr>`;
+    }).join("") || `<tr><td colspan="9" style="color:var(--muted)">이 PC의 [멀티 PC 관리] 탭에 다른 PC를 먼저 등록하세요.</td></tr>`;
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="9" style="color:var(--red)">${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function clusterNodeAct(nodeId, action) {
+  try {
+    const r = await api("/api/cluster/action", "POST", { nodeId, action, distro: "" });
+    toast(r.message);
+    await loadCluster();
+  } catch (e) { toast("오류: " + e.message); }
+}
+
+async function clusterBroadcast(action) {
+  try {
+    const r = await api("/api/cluster/action", "POST", { nodeId: "ALL", action, distro: "" });
+    const out = document.getElementById("clusterOut");
+    out.classList.remove("hidden");
+    out.textContent = r.output || r.message;
+    toast(r.message);
+    await loadCluster();
+  } catch (e) { toast("오류: " + e.message); }
+}
+
+async function clusterBroadcastExec() {
+  const command = document.getElementById("clusterCmd").value.trim();
+  if (!command) return;
+  const out = document.getElementById("clusterOut");
+  out.classList.remove("hidden");
+  out.textContent = "전체 PC에 명령 전송 중...";
+  try {
+    const r = await api("/api/cluster/exec", "POST", { command });
+    out.textContent = r.output || r.message;
+    toast(r.message);
+  } catch (e) { out.textContent = "오류: " + e.message; }
+}
+
+// Auto-login from ?token=... or saved localStorage
+(function init() {
+  const params = new URLSearchParams(window.location.search);
+  const urlTok = params.get("token");
+  if (urlTok) {
+    history.replaceState({}, "", "/");
+    doLogin(urlTok);
+    return;
+  }
+  const saved = localStorage.getItem("wslm_web_token");
+  if (saved) doLogin(saved);
+})();
+</script>
+</body>
+</html>

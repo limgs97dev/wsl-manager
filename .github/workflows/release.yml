@@ -1,0 +1,57 @@
+name: Build & Release WSL Manager
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary (path-anonymized)
+        shell: pwsh
+        working-directory: WSLManager-Rust
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/cargo-home --remap-path-prefix=$env:GITHUB_WORKSPACE=/src"
+          cargo build --release
+
+      - name: Run unit tests (pairing code)
+        shell: pwsh
+        working-directory: WSLManager-Rust
+        run: |
+          cargo test --release pairing_code_roundtrip
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc "installer\WSLManager-Rust.iss"
+
+      - name: Prepare release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "2.0.0" }
+          Copy-Item "WSLManager-Rust\target\release\WSLManager.exe" "dist\WSLManager-Lite-$ver.exe" -Force
+          Get-ChildItem dist
+
+      - name: Upload GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/WSLManager-Lite-*.exe
+            dist/WSLManager-Lite-Setup-*.exe
