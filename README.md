@@ -10,9 +10,9 @@ WebView2, Electron, .NET 런타임 없이 **순수 Win32 API + Rust**로만 제�
 
 | 항목 | 실측 스펙 |
 | :--- | :--- |
-| **단일 실행파일 크기** | **~970 KB** (외부 DLL 불필요, Windows 기본 DLL만 사용) |
+| **단일 실행파일 크기** | **~1.04 MB** (외부 DLL 불필요, Windows 기본 DLL만 사용) |
 | **설치 파일 크기** | **~2.3 MB** (Inno Setup) |
-| **트레이 상주 메모리 (`--minimized`)** | **WorkingSet ~3.4 MB** / **Private ~3.8 MB** |
+| **트레이 상주 메모리 (`--minimized`)** | **WorkingSet ~4.3 MB** / **Private ~3.7 MB** |
 | **창 활성 시 메모리** | **Private ~4.3 MB** (WebView2/자식 프로세스 0개) |
 | **권한 모델** | 일반 사용자 모드 실행 + 방화벽/`netsh`/디스크 압축 시에만 자동 UAC 분리 |
 
@@ -38,8 +38,11 @@ WebView2, Electron, .NET 런타임 없이 **순수 Win32 API + Rust**로만 제�
   - 128비트 랜덤 **Bearer 보안 토큰** 인증 (상수 시간 비교)
   - **`wslm://IP:포트#토큰` 연결 코드** 원클릭 복사·붙여넣기 페어링 및 **LAN UDP 자동 검색**
   - 메인 PC에서 여러 대의 Windows PC를 한 표로 모니터링하고 **원격 WSL/Docker 제어, 일괄 캐시 정리, 전체 PC 동시 명령 실행** 지원
-- **내장 웹 대시보드 (`http://<LAN 또는 Tailscale IP>:19480/`):**
-  - 스마트폰·태블릿·Mac·다른 PC 브라우저에서 토큰 로그인 또는 원클릭 링크로 접속해 **WSL · Docker · 열린 포트 Kill · systemd · 원격 명령 · 멀티 PC 클러스터**까지 제어
+- **내장 웹 대시보드 (`http://<LAN 또는 Tailscale IP>:19480/`) & QR 코드:**
+  - 스마트폰·태블릿·Mac·다른 PC 브라우저에서 **QR 코드 스캔** 또는 원클릭 링크로 접속해 **WSL · Docker · 열린 포트 Kill · systemd · 원격 명령 · 멀티 PC 클러스터**까지 제어
+- **하이브리드 원격 화면 제어 (내장 경량 원격 데스크톱 + TailRemote 60~120 FPS 연동):**
+  - **내장 원격 화면 (`원격 화면` 탭):** 별도 앱 설치 없이 순수 Rust Win32(`BitBlt` + `SendInput`)로 이 PC 및 클러스터의 모든 Windows PC 화면을 실시간 스트리밍(5~15 FPS, 화질/해상도 조절)하고 마우스·터치 우클릭·키보드·한글 텍스트·단축키(`Win`, `Alt+Tab`, `작업관리자` 등)로 즉시 제어 (화면 미시청 시 추가 RAM 0 MB)
+  - **TailRemote 원클릭 연동:** 60~120 FPS 하드웨어 가속이 필요할 때 버튼 하나로 TailRemote 실행 또는 바로 열기 지원
 
 ### 4. 포트 · systemd 서비스 · Docker · 스택 프로비저닝 · 고급 도구
 - **열린 포트 & 프로세스 Kill:** `ss -tlnp` 파싱으로 포트 점유 프로세스 확인 및 `SIGTERM` / `SIGKILL(-9)` 종료

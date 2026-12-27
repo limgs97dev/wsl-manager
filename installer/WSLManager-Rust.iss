@@ -1,6 +1,6 @@
 ; WSL Manager (Rust Native) Inno Setup Script
 #define MyAppName "WSL Manager"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "WSLManager"
 #define MyAppExeName "WSLManager.exe"
 

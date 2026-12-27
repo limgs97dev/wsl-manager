@@ -14,6 +14,10 @@ use crate::power_tools::{
     systemd_service_action,
 };
 use crate::remote_access::RemoteAccessService;
+use crate::remote_screen::{
+    capture_screen_jpeg, inject_remote_input, inspect_tailremote, launch_or_open_tailremote,
+    RemoteInputEvent,
+};
 use crate::settings::SettingsService;
 use crate::win32_util::get_drive_free_and_total;
 use crate::wsl_cli::WslCliService;
@@ -225,6 +229,13 @@ struct ClusterActionReq {
 #[serde(rename_all = "camelCase")]
 struct ClusterExecReq {
     command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClusterInputReq {
+    node_id: String,
+    event: RemoteInputEvent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -796,6 +807,103 @@ fn handle_http_connection(agent: ClusterAgent, mut stream: TcpStream) {
                 output: sections.join("\n\n"),
             });
         }
+        ("GET", p) if p.starts_with("/api/screen/frame") => {
+            let q: u8 = extract_query_param(p, "q")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60);
+            let scale: u8 = extract_query_param(p, "scale")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(75);
+            match capture_screen_jpeg(q, scale) {
+                Ok((w, h, jpeg)) => write_http_jpeg(&mut stream, w, h, &jpeg),
+                Err(err) => write_http_json(&mut stream, "500 Internal Server Error", &RemoteApiResult {
+                    success: false,
+                    message: err,
+                    output: String::new(),
+                }),
+            }
+        }
+        ("POST", "/api/screen/input") => {
+            let Ok(ev) = serde_json::from_str::<RemoteInputEvent>(&body) else {
+                write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: "잘못된 입력 이벤트".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            let _ = inject_remote_input(&ev);
+            write_http_json(&mut stream, "200 OK", &RemoteApiResult {
+                success: true,
+                message: "ok".to_string(),
+                output: String::new(),
+            });
+        }
+        ("GET", "/api/tailremote/status") => {
+            let st = inspect_tailremote();
+            write_http_json(&mut stream, "200 OK", &st);
+        }
+        ("POST", "/api/tailremote/launch") => {
+            let (ok, msg) = launch_or_open_tailremote();
+            write_http_json(&mut stream, "200 OK", &RemoteApiResult {
+                success: ok,
+                message: msg,
+                output: String::new(),
+            });
+        }
+        ("GET", p) if p.starts_with("/api/cluster/screen") => {
+            let node_id = extract_query_param(p, "nodeId").unwrap_or_default();
+            let q = extract_query_param(p, "q").unwrap_or_else(|| "60".to_string());
+            let scale = extract_query_param(p, "scale").unwrap_or_else(|| "75".to_string());
+            let Some(node) = agent.settings.get_cluster_nodes().into_iter().find(|n| n.id == node_id) else {
+                write_http_json(&mut stream, "404 Not Found", &RemoteApiResult {
+                    success: false,
+                    message: "대상 클러스터 PC를 찾을 수 없습니다.".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            let remote_path = format!("/api/screen/frame?q={}&scale={}", q, scale);
+            match http_call_bytes(&node, "GET", &remote_path, None, 6) {
+                Ok(jpeg) => write_http_jpeg(&mut stream, 0, 0, &jpeg),
+                Err(err) => write_http_json(&mut stream, "502 Bad Gateway", &RemoteApiResult {
+                    success: false,
+                    message: err,
+                    output: String::new(),
+                }),
+            }
+        }
+        ("POST", "/api/cluster/input") => {
+            let Ok(req) = serde_json::from_str::<ClusterInputReq>(&body) else {
+                write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: "잘못된 클러스터 입력 요청".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            let Some(node) = agent.settings.get_cluster_nodes().into_iter().find(|n| n.id == req.node_id) else {
+                write_http_json(&mut stream, "404 Not Found", &RemoteApiResult {
+                    success: false,
+                    message: "대상 클러스터 PC를 찾을 수 없습니다.".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            let ev_json = serde_json::to_string(&req.event).unwrap_or_else(|_| "{}".to_string());
+            match http_call(&node, "POST", "/api/screen/input", Some(&ev_json), 4) {
+                Ok(_) => write_http_json(&mut stream, "200 OK", &RemoteApiResult {
+                    success: true,
+                    message: "ok".to_string(),
+                    output: String::new(),
+                }),
+                Err(err) => write_http_json(&mut stream, "502 Bad Gateway", &RemoteApiResult {
+                    success: false,
+                    message: err,
+                    output: String::new(),
+                }),
+            }
+        }
         _ => {
             write_http_json(&mut stream, "404 Not Found", &RemoteApiResult {
                 success: false,
@@ -874,6 +982,18 @@ fn resolve_distro_param(agent: &ClusterAgent, path: &str) -> String {
         .find(|d| d.is_running() || d.is_default)
         .map(|d| d.name)
         .unwrap_or_default()
+}
+
+fn write_http_jpeg(stream: &mut TcpStream, w: u32, h: u32, jpeg: &[u8]) {
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Screen-Width: {}\r\nX-Screen-Height: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        jpeg.len(),
+        w,
+        h
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(jpeg);
+    let _ = stream.flush();
 }
 
 fn write_http_html(stream: &mut TcpStream, status: &str, html: &str) {
@@ -1034,6 +1154,57 @@ pub fn send_node_exec(
     serde_json::from_str::<RemoteApiResult>(&body).map_err(|e| format!("응답 파싱 오류: {}", e))
 }
 
+fn http_call_bytes(
+    node: &ClusterNode,
+    method: &str,
+    path: &str,
+    json_body: Option<&str>,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let addr_str = format!("{}:{}", node.host.trim(), node.port);
+    let sock_addr: SocketAddr = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format!("주소 해석 실패 ({}): {}", addr_str, e))?
+        .next()
+        .ok_or_else(|| format!("유효한 주소 없음: {}", addr_str))?;
+
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3))
+        .map_err(|e| format!("연결 실패 ({}): {}", addr_str, e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let body = json_body.unwrap_or("");
+    let req = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        method,
+        path,
+        addr_str,
+        node.token.trim(),
+        body.len(),
+        body
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("요청 전송 실패: {}", e))?;
+    let _ = stream.flush();
+
+    let mut resp = Vec::new();
+    stream
+        .read_to_end(&mut resp)
+        .map_err(|e| format!("응답 수신 실패: {}", e))?;
+
+    let pos = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "잘못된 HTTP 응답".to_string())?;
+    let hdr = String::from_utf8_lossy(&resp[..pos]);
+    let status_line = hdr.lines().next().unwrap_or("");
+    if !status_line.contains("200") {
+        return Err(format!("원격 화면 오류 ({})", status_line));
+    }
+    Ok(resp[pos + 4..].to_vec())
+}
+
 fn http_call(
     node: &ClusterNode,
     method: &str,
@@ -1149,6 +1320,12 @@ mod tests {
         assert!(html_resp.contains("200 OK"));
         assert!(html_resp.contains("text/html"));
         assert!(html_resp.contains("wsl-manager"));
+
+        // Verify live screen JPEG capture endpoint returns valid JPEG (FF D8)
+        let jpeg = http_call_bytes(&good_node, "GET", "/api/screen/frame?q=50&scale=50", None, 6)
+            .expect("screen capture should return jpeg");
+        assert!(jpeg.len() > 500, "jpeg too small: {}", jpeg.len());
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "valid JPEG SOI header");
 
         let _ = agent.stop(false);
     }

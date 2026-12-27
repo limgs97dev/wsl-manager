@@ -69,6 +69,7 @@ use crate::remote_access::{
     import_ssh_config_profiles, open_sftp_client, open_ssh_client, run_scp_download,
     run_scp_upload, RemoteAccessService, RemoteAccessStatus,
 };
+use crate::remote_screen::{launch_or_open_tailremote, show_qr_dialog};
 use crate::settings::SettingsService;
 use crate::ui::add_distro_dialog::show_add_distro_dialog;
 use crate::ui::chart::{paint_line_chart, rgb, ChartColors};
@@ -293,6 +294,8 @@ const ID_CL_CMD_RUN_ALL: usize = 958;
 const ID_CL_OUTPUT: usize = 959;
 const ID_CL_OPEN_WEB: usize = 960;
 const ID_CL_COPY_WEB_URL: usize = 961;
+const ID_CL_QR_CODE: usize = 962;
+const ID_CL_TAILREMOTE: usize = 963;
 
 // WSL Power Tools control IDs
 const ID_TL_DISTRO: usize = 850;
@@ -1553,8 +1556,10 @@ unsafe fn build_all_controls(s: &mut AppState, hinst: *mut core::ffi::c_void) {
     s.cl_lbl_agent_status = make_lbl("에이전트 상태 확인 중...", false);
     let cl_btn_copy_lan = make_btn("LAN 코드", ID_CL_COPY_LAN, false);
     let cl_btn_copy_ts = make_btn("TS 코드", ID_CL_COPY_TS, false);
-    let cl_btn_open_web = make_btn("웹 대시보드 열기", ID_CL_OPEN_WEB, true);
-    let cl_btn_copy_web = make_btn("웹 링크 복사", ID_CL_COPY_WEB_URL, false);
+    let cl_btn_open_web = make_btn("웹 대시보드", ID_CL_OPEN_WEB, true);
+    let cl_btn_copy_web = make_btn("웹 링크", ID_CL_COPY_WEB_URL, false);
+    let cl_btn_qr = make_btn("QR 코드", ID_CL_QR_CODE, true);
+    let cl_btn_tailremote = make_btn("TailRemote", ID_CL_TAILREMOTE, false);
 
     let cl_hdr2 = make_lbl("[2] 등록된 Windows PC 클러스터 목록 (더블클릭: 원격 상세/Docker 불러오기)", true);
     let cl_btn_add_clip = make_btn("+ 클립보드 연결 코드로 PC 추가", ID_CL_ADD_CLIP, true);
@@ -1602,7 +1607,7 @@ unsafe fn build_all_controls(s: &mut AppState, hinst: *mut core::ffi::c_void) {
 
     s.page_controls[10].extend([
         cl_hdr1, cl_lbl_p, s.cl_txt_port, s.cl_chk_autostart, cl_btn_start, cl_btn_stop, cl_btn_regen,
-        s.cl_lbl_agent_status, cl_btn_copy_lan, cl_btn_copy_ts, cl_btn_open_web, cl_btn_copy_web,
+        s.cl_lbl_agent_status, cl_btn_copy_lan, cl_btn_copy_ts, cl_btn_open_web, cl_btn_copy_web, cl_btn_qr, cl_btn_tailremote,
         cl_hdr2, cl_btn_add_clip, cl_btn_discover, cl_btn_refresh, cl_btn_del, cl_btn_bcache, cl_btn_bshut,
         s.cl_node_list,
         cl_hdr3, s.cl_cmb_distro, cl_btn_wstart, cl_btn_wstop, cl_btn_wcache, cl_btn_wshut, cl_btn_ssh, cl_btn_sftp,
@@ -1948,40 +1953,42 @@ unsafe fn layout_controls(s: &AppState) {
     MoveWindow(p10[5], cx + cw - 204, 68, 102, 27, 1); // stop agent
     MoveWindow(p10[6], cx + cw - 96, 68, 96, 27, 1); // regen token
 
-    MoveWindow(p10[7], cx, 104, (cw - 392).max(160), 20, 1); // agent status lbl
-    MoveWindow(p10[8], cx + cw - 384, 100, 74, 27, 1); // copy lan code
-    MoveWindow(p10[9], cx + cw - 304, 100, 68, 27, 1); // copy ts code
-    MoveWindow(p10[10], cx + cw - 230, 100, 126, 27, 1); // open web dashboard
-    MoveWindow(p10[11], cx + cw - 98, 100, 98, 27, 1); // copy web url
+    MoveWindow(p10[7], cx, 104, (cw - 472).max(140), 20, 1); // agent status lbl
+    MoveWindow(p10[8], cx + cw - 464, 100, 68, 27, 1); // copy lan code
+    MoveWindow(p10[9], cx + cw - 392, 100, 62, 27, 1); // copy ts code
+    MoveWindow(p10[10], cx + cw - 326, 100, 86, 27, 1); // open web dashboard
+    MoveWindow(p10[11], cx + cw - 236, 100, 66, 27, 1); // copy web url
+    MoveWindow(p10[12], cx + cw - 166, 100, 74, 27, 1); // QR code popup
+    MoveWindow(p10[13], cx + cw - 88, 100, 88, 27, 1); // TailRemote hybrid
 
-    MoveWindow(p10[12], cx, 136, cw, 20, 1); // hdr2
-    MoveWindow(p10[13], cx, 160, 198, 27, 1); // add clip
-    MoveWindow(p10[14], cx + 204, 160, 102, 27, 1); // discover
-    MoveWindow(p10[15], cx + 312, 160, 96, 27, 1); // refresh all
-    MoveWindow(p10[16], cx + 414, 160, 74, 27, 1); // del
-    MoveWindow(p10[17], cx + cw - 236, 160, 114, 27, 1); // bcast cache
-    MoveWindow(p10[18], cx + cw - 116, 160, 116, 27, 1); // bcast shutdown
+    MoveWindow(p10[14], cx, 136, cw, 20, 1); // hdr2
+    MoveWindow(p10[15], cx, 160, 198, 27, 1); // add clip
+    MoveWindow(p10[16], cx + 204, 160, 102, 27, 1); // discover
+    MoveWindow(p10[17], cx + 312, 160, 96, 27, 1); // refresh all
+    MoveWindow(p10[18], cx + 414, 160, 74, 27, 1); // del
+    MoveWindow(p10[19], cx + cw - 236, 160, 114, 27, 1); // bcast cache
+    MoveWindow(p10[20], cx + cw - 116, 160, 116, 27, 1); // bcast shutdown
 
     let node_h = ((ch - 260) * 42 / 100).max(115);
-    MoveWindow(p10[19], cx, 194, cw, node_h, 1); // node listview
+    MoveWindow(p10[21], cx, 194, cw, node_h, 1); // node listview
 
     let sec3_y = 204 + node_h;
-    MoveWindow(p10[20], cx, sec3_y, cw, 20, 1); // hdr3
+    MoveWindow(p10[22], cx, sec3_y, cw, 20, 1); // hdr3
 
     let act_y = sec3_y + 24;
-    MoveWindow(p10[21], cx, act_y, 124, 180, 1); // distro combo
-    MoveWindow(p10[22], cx + 130, act_y, 68, 26, 1); // wsl start
-    MoveWindow(p10[23], cx + 202, act_y, 68, 26, 1); // wsl stop
-    MoveWindow(p10[24], cx + 274, act_y, 66, 26, 1); // wsl cache
-    MoveWindow(p10[25], cx + 344, act_y, 68, 26, 1); // wsl shutdown
-    MoveWindow(p10[26], cx + 418, act_y, 70, 26, 1); // ssh
-    MoveWindow(p10[27], cx + 492, act_y, 52, 26, 1); // sftp
+    MoveWindow(p10[23], cx, act_y, 124, 180, 1); // distro combo
+    MoveWindow(p10[24], cx + 130, act_y, 68, 26, 1); // wsl start
+    MoveWindow(p10[25], cx + 202, act_y, 68, 26, 1); // wsl stop
+    MoveWindow(p10[26], cx + 274, act_y, 66, 26, 1); // wsl cache
+    MoveWindow(p10[27], cx + 344, act_y, 68, 26, 1); // wsl shutdown
+    MoveWindow(p10[28], cx + 418, act_y, 70, 26, 1); // ssh
+    MoveWindow(p10[29], cx + 492, act_y, 52, 26, 1); // sftp
 
     let dk_btn_x = (cx + 556).min(cx + cw - 270);
-    MoveWindow(p10[28], dk_btn_x, act_y, 108, 26, 1); // dk refresh
-    MoveWindow(p10[29], dk_btn_x + 112, act_y, 46, 26, 1); // dk start
-    MoveWindow(p10[30], dk_btn_x + 162, act_y, 46, 26, 1); // dk stop
-    MoveWindow(p10[31], dk_btn_x + 212, act_y, 56, 26, 1); // dk restart
+    MoveWindow(p10[30], dk_btn_x, act_y, 108, 26, 1); // dk refresh
+    MoveWindow(p10[31], dk_btn_x + 112, act_y, 46, 26, 1); // dk start
+    MoveWindow(p10[32], dk_btn_x + 162, act_y, 46, 26, 1); // dk stop
+    MoveWindow(p10[33], dk_btn_x + 212, act_y, 56, 26, 1); // dk restart
 
     let bot_y = act_y + 32;
     let bot_h = (ch - bot_y).max(110);
@@ -1989,11 +1996,11 @@ unsafe fn layout_controls(s: &AppState) {
     let cl_rx = cx + cl_lw + 14;
     let cl_rw = cw - cl_lw - 14;
 
-    MoveWindow(p10[32], cx, bot_y, cl_lw, bot_h, 1); // remote docker listview
-    MoveWindow(p10[33], cl_rx, bot_y, (cl_rw - 196).max(100), 25, 1); // cmd input
-    MoveWindow(p10[34], cl_rx + cl_rw - 190, bot_y - 1, 74, 27, 1); // run one
-    MoveWindow(p10[35], cl_rx + cl_rw - 112, bot_y - 1, 112, 27, 1); // run all
-    MoveWindow(p10[36], cl_rx, bot_y + 30, cl_rw, (bot_h - 30).max(75), 1); // output
+    MoveWindow(p10[34], cx, bot_y, cl_lw, bot_h, 1); // remote docker listview
+    MoveWindow(p10[35], cl_rx, bot_y, (cl_rw - 196).max(100), 25, 1); // cmd input
+    MoveWindow(p10[36], cl_rx + cl_rw - 190, bot_y - 1, 74, 27, 1); // run one
+    MoveWindow(p10[37], cl_rx + cl_rw - 112, bot_y - 1, 112, 27, 1); // run all
+    MoveWindow(p10[38], cl_rx, bot_y + 30, cl_rw, (bot_h - 30).max(75), 1); // output
 }
 
 unsafe fn switch_page(s: &mut AppState, page: usize) {
@@ -3976,6 +3983,26 @@ unsafe fn handle_command(s: &mut AppState, id: usize, code: u32) {
             let url = format!("http://{}:{}/?token={}", host, port, token);
             copy_text_to_clipboard(s.hwnd, &url);
             set_status(s, format!("원클릭 웹 대시보드 링크 복사됨 (http://{}:{}/) — 폰·브라우저에서 바로 열 수 있습니다.", host, port));
+        }
+        ID_CL_QR_CODE => {
+            let port = s.settings.current().cluster_agent_port;
+            let token = s.cluster_agent.ensure_token();
+            if !s.cluster_agent.is_running() {
+                let _ = s.cluster_agent.start(port, false);
+                update_cluster_agent_label(s);
+            }
+            let ts_ip = crate::remote_access::quick_tailscale_ip();
+            let host = if !ts_ip.is_empty() {
+                ts_ip
+            } else {
+                RemoteAccessService::detect_lan_ip()
+            };
+            let url = format!("http://{}:{}/?token={}", host, port, token);
+            show_qr_dialog(s.hwnd, &url, s.theme.dark);
+        }
+        ID_CL_TAILREMOTE => {
+            let (_, msg) = launch_or_open_tailremote();
+            set_status(s, msg);
         }
         ID_CL_ADD_CLIP => {
             let Some(clip) = get_clipboard_text(s.hwnd) else {

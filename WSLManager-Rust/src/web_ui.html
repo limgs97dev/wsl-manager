@@ -169,6 +169,7 @@
 
   <nav>
     <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">대시보드 · WSL</button>
+    <button class="tab-btn" data-tab="desktop" onclick="switchTab('desktop')">원격 화면 (Desktop)</button>
     <button class="tab-btn" data-tab="docker" onclick="switchTab('docker')">Docker</button>
     <button class="tab-btn" data-tab="ports" onclick="switchTab('ports')">열린 포트 · Kill</button>
     <button class="tab-btn" data-tab="services" onclick="switchTab('services')">systemd 서비스</button>
@@ -217,6 +218,66 @@
             <tbody id="distroBody"></tbody>
           </table>
         </div>
+      </div>
+    </section>
+
+    <!-- TAB: REMOTE DESKTOP -->
+    <section id="tab-desktop" class="hidden">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">
+            <span class="mono" style="color:var(--accent)">&gt;_</span>
+            <span>원격 화면 제어 (내장 경량 스트리밍 · TailRemote 하이브리드)</span>
+          </div>
+          <div class="row-actions">
+            <select id="rdTarget" onchange="onRdTargetChange()">
+              <option value="LOCAL">이 PC (로컬)</option>
+            </select>
+            <select id="rdFps">
+              <option value="200">5 FPS</option>
+              <option value="100" selected>10 FPS</option>
+              <option value="65">15 FPS</option>
+            </select>
+            <select id="rdQuality">
+              <option value="45">화질 45 (저대역)</option>
+              <option value="62" selected>화질 62 (균형)</option>
+              <option value="82">화질 82 (선명)</option>
+            </select>
+            <select id="rdScale">
+              <option value="50">50%</option>
+              <option value="75" selected>75%</option>
+              <option value="100">100%</option>
+            </select>
+            <button id="rdToggleBtn" class="btn-accent" onclick="toggleDesktopStream()">스트림 시작</button>
+            <button onclick="toggleFullscreenScreen()">전체화면</button>
+            <button class="btn-green" id="rdTailRemoteBtn" onclick="openTailRemoteHybrid()">TailRemote 60~120fps</button>
+          </div>
+        </div>
+
+        <div class="row-actions" style="margin-bottom:10px;">
+          <input id="rdTextInput" class="mono" style="flex:1; min-width:180px;" placeholder="한글/영문 텍스트 입력 후 전송 (모바일 키보드 추천)" onkeydown="if(event.key==='Enter') sendRemoteText()" />
+          <button class="btn-accent" onclick="sendRemoteText()">텍스트 전송</button>
+          <button onclick="sendShortcut('enter')">Enter</button>
+          <button onclick="sendShortcut('esc')">Esc</button>
+          <button onclick="sendShortcut('win')">Win</button>
+          <button onclick="sendShortcut('win+d')">바탕화면</button>
+          <button onclick="sendShortcut('alt+tab')">Alt+Tab</button>
+          <button onclick="sendShortcut('ctrl+c')">Ctrl+C</button>
+          <button onclick="sendShortcut('ctrl+v')">Ctrl+V</button>
+          <button onclick="sendShortcut('taskmgr')">작업관리자</button>
+          <label style="font-size:12px; color:var(--muted); cursor:pointer; margin-left:4px;">
+            <input type="checkbox" id="rdRightClickMode" /> 터치 우클릭
+          </label>
+        </div>
+
+        <div id="rdViewport" tabindex="0" style="position:relative; background:#0d0c0b; border:1px solid var(--border); border-radius:6px; overflow:hidden; min-height:280px; display:flex; align-items:center; justify-content:center; outline:none;">
+          <img id="rdImg" draggable="false" style="width:100%; height:auto; display:none; cursor:crosshair; user-select:none; -webkit-user-drag:none;" />
+          <div id="rdPlaceholder" style="color:var(--muted); padding:60px 20px; text-align:center;">
+            <strong>[스트림 시작]</strong>을 누르면 이 PC 화면이 실시간 표시됩니다.<br/>
+            화면을 클릭하면 마우스/키보드 입력이 즉시 전달되며, 60~120 FPS 고프레임이 필요하면 <strong>[TailRemote]</strong> 버튼을 누르세요.
+          </div>
+        </div>
+        <div id="rdStats" class="mono" style="margin-top:8px; font-size:11.5px; color:var(--muted);">대기 중</div>
       </div>
     </section>
 
@@ -408,11 +469,13 @@ function startPolling() {
 }
 
 function switchTab(tab) {
+  if (CUR_TAB === "desktop" && tab !== "desktop") stopDesktopStream();
   CUR_TAB = tab;
   document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll("main > section").forEach(s => s.classList.add("hidden"));
   document.getElementById("tab-" + tab).classList.remove("hidden");
   if (tab === "overview") loadOverview();
+  if (tab === "desktop") prepareDesktopTab();
   if (tab === "docker") loadDocker();
   if (tab === "ports") loadPorts();
   if (tab === "services") loadServices();
@@ -677,6 +740,188 @@ async function clusterBroadcastExec() {
     out.textContent = r.output || r.message;
     toast(r.message);
   } catch (e) { out.textContent = "오류: " + e.message; }
+}
+
+// ==================== REMOTE DESKTOP (HYBRID) ====================
+let RD_RUNNING = false;
+let RD_TIMER = null;
+let RD_INFLIGHT = false;
+let RD_LAST_URL = null;
+let RD_TAILREMOTE = null;
+let RD_LAST_MOVE_TS = 0;
+
+async function prepareDesktopTab() {
+  try {
+    RD_TAILREMOTE = await api("/api/tailremote/status");
+    const btn = document.getElementById("rdTailRemoteBtn");
+    btn.textContent = RD_TAILREMOTE.running
+      ? "TailRemote 열기 (실행 중)"
+      : (RD_TAILREMOTE.installed ? "TailRemote 시작 (60fps)" : "TailRemote 설치 (60fps)");
+  } catch {}
+  try {
+    const nodes = await api("/api/cluster/statuses");
+    const sel = document.getElementById("rdTarget");
+    const prev = sel.value;
+    sel.innerHTML = `<option value="LOCAL">이 PC (${esc(LAST_SNAP?.hostname || "로컬")})</option>` +
+      nodes.filter(n => n.online).map(n =>
+        `<option value="${esc(n.id)}">${esc(n.snapshot?.hostname || n.name)} (${esc(n.host)})</option>`
+      ).join("");
+    if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+  } catch {}
+}
+
+function onRdTargetChange() {
+  if (RD_RUNNING) { stopDesktopStream(); startDesktopStream(); }
+}
+
+function toggleDesktopStream() {
+  if (RD_RUNNING) stopDesktopStream();
+  else startDesktopStream();
+}
+
+function startDesktopStream() {
+  RD_RUNNING = true;
+  document.getElementById("rdToggleBtn").textContent = "스트림 중지";
+  document.getElementById("rdPlaceholder").classList.add("hidden");
+  document.getElementById("rdImg").style.display = "block";
+  document.getElementById("rdViewport").focus();
+  pumpDesktopFrame();
+}
+
+function stopDesktopStream() {
+  RD_RUNNING = false;
+  clearTimeout(RD_TIMER);
+  document.getElementById("rdToggleBtn").textContent = "스트림 시작";
+  document.getElementById("rdStats").textContent = "스트림 중지됨 (CPU/RAM 0% 대기)";
+}
+
+async function pumpDesktopFrame() {
+  if (!RD_RUNNING || RD_INFLIGHT) return;
+  RD_INFLIGHT = true;
+  const t0 = performance.now();
+  const target = document.getElementById("rdTarget").value;
+  const q = document.getElementById("rdQuality").value;
+  const scale = document.getElementById("rdScale").value;
+  const interval = Number(document.getElementById("rdFps").value) || 100;
+  const path = target === "LOCAL"
+    ? `/api/screen/frame?q=${q}&scale=${scale}&_=${Date.now()}`
+    : `/api/cluster/screen?nodeId=${encodeURIComponent(target)}&q=${q}&scale=${scale}&_=${Date.now()}`;
+  try {
+    const res = await fetch(path, { headers: { "Authorization": "Bearer " + TOKEN } });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const img = document.getElementById("rdImg");
+    img.src = url;
+    if (RD_LAST_URL) URL.revokeObjectURL(RD_LAST_URL);
+    RD_LAST_URL = url;
+    const ms = Math.round(performance.now() - t0);
+    const kb = Math.round(blob.size / 1024);
+    document.getElementById("rdStats").textContent = `스트리밍 중 · ${kb} KB/frame · 응답 ${ms}ms · 클릭/키보드 제어 활성`;
+  } catch (e) {
+    document.getElementById("rdStats").textContent = "프레임 오류: " + e.message;
+  } finally {
+    RD_INFLIGHT = false;
+    if (RD_RUNNING) RD_TIMER = setTimeout(pumpDesktopFrame, interval);
+  }
+}
+
+async function sendInputEvent(ev) {
+  const target = document.getElementById("rdTarget").value;
+  try {
+    if (target === "LOCAL") {
+      await api("/api/screen/input", "POST", ev);
+    } else {
+      await api("/api/cluster/input", "POST", { nodeId: target, event: ev });
+    }
+  } catch {}
+}
+
+function imgCoords(e) {
+  const img = document.getElementById("rdImg");
+  const r = img.getBoundingClientRect();
+  if (!r.width || !r.height) return null;
+  const x = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+  const y = Math.max(0, Math.min(1, (e.clientY - r.top) / r.height));
+  return { x, y };
+}
+
+(function bindDesktopEvents() {
+  const img = document.getElementById("rdImg");
+  const vp = document.getElementById("rdViewport");
+  img.addEventListener("contextmenu", e => e.preventDefault());
+  img.addEventListener("mousedown", e => {
+    if (!RD_RUNNING) return;
+    vp.focus();
+    const c = imgCoords(e); if (!c) return;
+    const forceRight = document.getElementById("rdRightClickMode").checked;
+    const btn = forceRight ? 2 : e.button;
+    sendInputEvent({ kind: "mousedown", x: c.x, y: c.y, button: btn });
+  });
+  img.addEventListener("mouseup", e => {
+    if (!RD_RUNNING) return;
+    const c = imgCoords(e); if (!c) return;
+    const forceRight = document.getElementById("rdRightClickMode").checked;
+    const btn = forceRight ? 2 : e.button;
+    sendInputEvent({ kind: "mouseup", x: c.x, y: c.y, button: btn });
+  });
+  img.addEventListener("mousemove", e => {
+    if (!RD_RUNNING || e.buttons === 0) return;
+    const now = performance.now();
+    if (now - RD_LAST_MOVE_TS < 45) return;
+    RD_LAST_MOVE_TS = now;
+    const c = imgCoords(e); if (!c) return;
+    sendInputEvent({ kind: "move", x: c.x, y: c.y });
+  });
+  img.addEventListener("wheel", e => {
+    if (!RD_RUNNING) return;
+    e.preventDefault();
+    const c = imgCoords(e); if (!c) return;
+    sendInputEvent({ kind: "wheel", x: c.x, y: c.y, deltaY: Math.round(e.deltaY) });
+  }, { passive: false });
+  vp.addEventListener("keydown", e => {
+    if (!RD_RUNNING) return;
+    if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+    e.preventDefault();
+    sendInputEvent({ kind: "keydown", key: e.key, code: e.code });
+  });
+  vp.addEventListener("keyup", e => {
+    if (!RD_RUNNING) return;
+    if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+    e.preventDefault();
+    sendInputEvent({ kind: "keyup", key: e.key, code: e.code });
+  });
+})();
+
+async function sendRemoteText() {
+  const inp = document.getElementById("rdTextInput");
+  const text = inp.value;
+  if (!text) return;
+  await sendInputEvent({ kind: "text", text });
+  inp.value = "";
+  toast("텍스트 입력을 전송했습니다.");
+}
+
+async function sendShortcut(key) {
+  await sendInputEvent({ kind: "shortcut", key });
+}
+
+function toggleFullscreenScreen() {
+  const vp = document.getElementById("rdViewport");
+  if (!document.fullscreenElement) vp.requestFullscreen?.();
+  else document.exitFullscreen?.();
+}
+
+async function openTailRemoteHybrid() {
+  if (RD_TAILREMOTE && RD_TAILREMOTE.running && RD_TAILREMOTE.url) {
+    window.open(RD_TAILREMOTE.url, "_blank");
+    return;
+  }
+  try {
+    const r = await api("/api/tailremote/launch", "POST", {});
+    toast(r.message);
+    setTimeout(prepareDesktopTab, 2500);
+  } catch (e) { toast("오류: " + e.message); }
 }
 
 // Auto-login from ?token=... or saved localStorage
