@@ -4,6 +4,7 @@ pub mod chart;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, SIZE, WPARAM, LRESULT};
@@ -50,8 +51,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::automation::AutomationService;
 use crate::cluster::{
     build_pairing_code, discover_lan_peers, fetch_node_docker, fetch_node_status, local_hostname,
-    parse_pairing_code, send_node_docker_action, send_node_exec, send_node_wsl_action,
-    ClusterAgent, DiscoveredPeer, NodeStatusSnapshot, RemoteDockerInfo,
+    parse_pairing_code, send_node_docker_action, send_node_exec, send_node_power_action,
+    send_node_wsl_action, ClusterAgent, DiscoveredPeer, NodeStatusSnapshot, RemoteDockerInfo,
 };
 use crate::elevation::is_administrator;
 use crate::models::{
@@ -70,6 +71,10 @@ use crate::remote_access::{
     run_scp_upload, RemoteAccessService, RemoteAccessStatus,
 };
 use crate::remote_screen::{launch_or_open_tailremote, show_qr_dialog};
+use crate::server_ops::{
+    list_usb_devices, send_webhook_alert, send_wol_magic_packet, set_keep_awake,
+    start_maintenance_watcher,
+};
 use crate::settings::SettingsService;
 use crate::ui::add_distro_dialog::show_add_distro_dialog;
 use crate::ui::chart::{paint_line_chart, rgb, ChartColors};
@@ -183,6 +188,15 @@ const ID_SET_CLOSE_TO_TRAY: usize = 610;
 const ID_SET_MIN_TO_TRAY: usize = 611;
 const ID_SET_TRAY_NOTIFY: usize = 612;
 const ID_SET_HIDE_NOW: usize = 613;
+const ID_SET_KEEP_AWAKE: usize = 614;
+const ID_SET_LOW_DISK: usize = 615;
+const ID_SET_WEBHOOK_URL: usize = 616;
+const ID_SET_WEBHOOK_TEST: usize = 617;
+const ID_SET_AUTOBACKUP: usize = 618;
+const ID_SET_AB_HOURS: usize = 619;
+const ID_SET_AB_KEEP: usize = 620;
+const ID_SET_AB_DIR: usize = 621;
+const ID_SET_AB_BROWSE: usize = 622;
 
 // Docker control IDs
 const ID_DK_DISTRO: usize = 700;
@@ -296,6 +310,8 @@ const ID_CL_OPEN_WEB: usize = 960;
 const ID_CL_COPY_WEB_URL: usize = 961;
 const ID_CL_QR_CODE: usize = 962;
 const ID_CL_TAILREMOTE: usize = 963;
+const ID_CL_WOL: usize = 964;
+const ID_CL_LOCK_PC: usize = 965;
 
 // WSL Power Tools control IDs
 const ID_TL_DISTRO: usize = 850;
@@ -320,6 +336,7 @@ const ID_TL_PRESET_FREE: usize = 868;
 const ID_TL_PRESET_PORTS: usize = 869;
 const ID_TL_PRESET_APT: usize = 870;
 const ID_TL_OUTPUT: usize = 871;
+const ID_TL_PRESET_USB: usize = 872;
 
 // Tray menu IDs
 const ID_TRAY_SHOW: usize = 9001;
@@ -439,6 +456,7 @@ struct AppState {
     automation: AutomationService,
     remote_access: RemoteAccessService,
     cluster_agent: ClusterAgent,
+    maintenance_stop: Arc<AtomicBool>,
 
     // Event queue from worker threads
     events: Arc<Mutex<VecDeque<UiEvent>>>,
@@ -549,6 +567,13 @@ struct AppState {
     set_txt_threshold: HWND,
     set_txt_interval: HWND,
     set_log_list: HWND,
+    set_chk_keep_awake: HWND,
+    set_txt_low_disk: HWND,
+    set_txt_webhook: HWND,
+    set_chk_autobackup: HWND,
+    set_txt_ab_hours: HWND,
+    set_txt_ab_keep: HWND,
+    set_txt_ab_dir: HWND,
 
     // Docker controls
     dk_cmb_distro: HWND,
@@ -690,6 +715,8 @@ pub fn run_app(start_minimized: bool, activate_msg_id: u32) {
         let initial_rules = settings.current().port_mapping_rules;
         let initial_ssh_profiles = settings.get_ssh_profiles();
         let initial_cluster_nodes = settings.get_cluster_nodes();
+        let maintenance_stop = Arc::new(AtomicBool::new(false));
+        set_keep_awake(settings.current().keep_awake_enabled);
         let priv_text = if is_administrator() {
             "관리자 권한 · Rust Native"
         } else {
@@ -713,6 +740,7 @@ pub fn run_app(start_minimized: bool, activate_msg_id: u32) {
             automation,
             remote_access,
             cluster_agent,
+            maintenance_stop,
             events,
             distros: Vec::new(),
             tray_menu_distros: Vec::new(),
@@ -807,6 +835,13 @@ pub fn run_app(start_minimized: bool, activate_msg_id: u32) {
             set_txt_threshold: null_mut(),
             set_txt_interval: null_mut(),
             set_log_list: null_mut(),
+            set_chk_keep_awake: null_mut(),
+            set_txt_low_disk: null_mut(),
+            set_txt_webhook: null_mut(),
+            set_chk_autobackup: null_mut(),
+            set_txt_ab_hours: null_mut(),
+            set_txt_ab_keep: null_mut(),
+            set_txt_ab_dir: null_mut(),
             dk_cmb_distro: null_mut(),
             dk_chk_only_running: null_mut(),
             dk_lbl_summary: null_mut(),
@@ -892,6 +927,22 @@ pub fn run_app(start_minimized: bool, activate_msg_id: u32) {
             });
         }
 
+        // Start Background Maintenance Watcher (Low Disk Alert, Scheduled Backup, Keep-Awake, Boot SSH Recovery)
+        {
+            let hwnd_val = hwnd as usize;
+            let ev_q = (*state_ptr).events.clone();
+            start_maintenance_watcher(
+                (*state_ptr).settings.clone(),
+                (*state_ptr).wsl_cli.clone(),
+                (*state_ptr).remote_access.clone(),
+                (*state_ptr).maintenance_stop.clone(),
+                move |title, body| {
+                    push_ui_event(hwnd_val, &ev_q, UiEvent::AutomationLog(format!("{}: {}", title, body)));
+                    push_ui_event(hwnd_val, &ev_q, UiEvent::Notify(title, body));
+                },
+            );
+        }
+
         // Initial async distro refresh + startup auto-start distros
         spawn_refresh_distros(&*state_ptr);
         {
@@ -926,6 +977,8 @@ pub fn run_app(start_minimized: bool, activate_msg_id: u32) {
 
         // Clean shutdown
         let final_state = Box::from_raw(state_ptr);
+        final_state.maintenance_stop.store(true, Ordering::Relaxed);
+        set_keep_awake(false);
         final_state.monitor.stop();
         final_state.port_forward.stop();
         final_state.cluster_agent.stop(false);
@@ -1289,11 +1342,27 @@ unsafe fn build_all_controls(s: &mut AppState, hinst: *mut core::ffi::c_void) {
 
     let set_lbl_cache = make_lbl("자동 페이지 캐시 정리 (Auto Cache Reclaim)", true);
     s.set_chk_autocache = make_chk("자동 캐시 정리 활성화", ID_SET_AUTOCACHE);
-    let set_lbl_thr = make_lbl("메모리 임계치 (%, 5분 쿨다운):", false);
+    let set_lbl_thr = make_lbl("메모리 임계(%):", false);
     s.set_txt_threshold = make_edit(ID_SET_THRESHOLD, false, false);
-    let set_lbl_int = make_lbl("정기 정리 주기 (분):", false);
+    let set_lbl_int = make_lbl("정리 주기(분):", false);
     s.set_txt_interval = make_edit(ID_SET_INTERVAL, false, false);
     let set_btn_save = make_btn("설정 저장", ID_SET_SAVE, true);
+
+    let set_lbl_ops = make_lbl("무인 서버 운영 · 알림(Discord/Telegram) · 예약 자동 백업", true);
+    s.set_chk_keep_awake = make_chk("절전 모드 방지 (Keep-Awake)", ID_SET_KEEP_AWAKE);
+    let set_lbl_low_disk = make_lbl("C: 부족 경고(GB):", false);
+    s.set_txt_low_disk = make_edit(ID_SET_LOW_DISK, false, false);
+    let set_lbl_wh = make_lbl("웹훅:", false);
+    s.set_txt_webhook = make_edit(ID_SET_WEBHOOK_URL, false, true);
+    let set_btn_wh_test = make_btn("웹훅 테스트", ID_SET_WEBHOOK_TEST, false);
+
+    s.set_chk_autobackup = make_chk("예약 자동백업", ID_SET_AUTOBACKUP);
+    let set_lbl_ab_h = make_lbl("주기(시간):", false);
+    s.set_txt_ab_hours = make_edit(ID_SET_AB_HOURS, false, false);
+    let set_lbl_ab_k = make_lbl("보관:", false);
+    s.set_txt_ab_keep = make_edit(ID_SET_AB_KEEP, false, false);
+    s.set_txt_ab_dir = make_edit(ID_SET_AB_DIR, false, true);
+    let set_btn_ab_browse = make_btn("폴더...", ID_SET_AB_BROWSE, false);
 
     let set_lbl_log = make_lbl("자동화 활동 로그", true);
     s.set_log_list = make_listbox(ID_SET_LOG);
@@ -1327,6 +1396,20 @@ unsafe fn build_all_controls(s: &mut AppState, hinst: *mut core::ffi::c_void) {
         s.set_chk_min_to_tray,    // 20
         s.set_chk_tray_notify,    // 21
         set_btn_hide_now,         // 22
+        set_lbl_ops,              // 23
+        s.set_chk_keep_awake,     // 24
+        set_lbl_low_disk,         // 25
+        s.set_txt_low_disk,       // 26
+        set_lbl_wh,               // 27
+        s.set_txt_webhook,        // 28
+        set_btn_wh_test,          // 29
+        s.set_chk_autobackup,     // 30
+        set_lbl_ab_h,             // 31
+        s.set_txt_ab_hours,       // 32
+        set_lbl_ab_k,             // 33
+        s.set_txt_ab_keep,        // 34
+        s.set_txt_ab_dir,         // 35
+        set_btn_ab_browse,        // 36
     ]);
 
     // === PAGE 5: Docker Services ===
@@ -1458,11 +1541,12 @@ unsafe fn build_all_controls(s: &mut AppState, hinst: *mut core::ffi::c_void) {
     let tl_btn_conf_save = make_btn("저장", ID_TL_CONF_SAVE, false);
     s.tl_txt_conf = make_edit(ID_TL_CONF_EDIT, true, true);
 
-    let tl_hdr3 = make_lbl("[3] 빠른 리눅스 명령 실행기 (출력 결과 바로 확인)", true);
+    let tl_hdr3 = make_lbl("[3] 빠른 리눅스 명령 실행기 · USB(usbipd) 조회", true);
     let tl_btn_df = make_btn("df -h", ID_TL_PRESET_DF, false);
     let tl_btn_free = make_btn("free -h", ID_TL_PRESET_FREE, false);
     let tl_btn_ports = make_btn("열린 포트", ID_TL_PRESET_PORTS, false);
     let tl_btn_apt = make_btn("apt update", ID_TL_PRESET_APT, false);
+    let tl_btn_usb = make_btn("USB 목록", ID_TL_PRESET_USB, false);
     s.tl_txt_cmd = make_edit(ID_TL_CMD_INPUT, false, true);
     SetWindowTextW(s.tl_txt_cmd, to_wide("uname -a && df -h /").as_ptr());
     s.tl_chk_root = make_chk("root 실행", ID_TL_CMD_ROOT);
@@ -1474,6 +1558,7 @@ unsafe fn build_all_controls(s: &mut AppState, hinst: *mut core::ffi::c_void) {
         tl_lbl_name, s.tl_txt_new_name, tl_lbl_dir, s.tl_txt_target_dir, tl_btn_browse, tl_btn_move, tl_btn_clone,
         tl_hdr2, tl_btn_conf_load, tl_btn_conf_systemd, tl_btn_conf_save, s.tl_txt_conf,
         tl_hdr3, tl_btn_df, tl_btn_free, tl_btn_ports, tl_btn_apt, s.tl_txt_cmd, s.tl_chk_root, tl_btn_run, s.tl_txt_output,
+        tl_btn_usb,
     ]);
 
     // === PAGE 8: Listening Ports & Systemd Services ===
@@ -1604,6 +1689,8 @@ unsafe fn build_all_controls(s: &mut AppState, hinst: *mut core::ffi::c_void) {
     let cl_btn_run_one = make_btn("선택 실행", ID_CL_CMD_RUN_ONE, false);
     let cl_btn_run_all = make_btn("전체 PC 동시실행", ID_CL_CMD_RUN_ALL, true);
     s.cl_txt_output = make_edit(ID_CL_OUTPUT, true, true);
+    let cl_btn_wol = make_btn("WoL 켜기", ID_CL_WOL, false);
+    let cl_btn_lock = make_btn("PC 잠금", ID_CL_LOCK_PC, false);
 
     s.page_controls[10].extend([
         cl_hdr1, cl_lbl_p, s.cl_txt_port, s.cl_chk_autostart, cl_btn_start, cl_btn_stop, cl_btn_regen,
@@ -1613,6 +1700,7 @@ unsafe fn build_all_controls(s: &mut AppState, hinst: *mut core::ffi::c_void) {
         cl_hdr3, s.cl_cmb_distro, cl_btn_wstart, cl_btn_wstop, cl_btn_wcache, cl_btn_wshut, cl_btn_ssh, cl_btn_sftp,
         cl_btn_dk_ref, cl_btn_dk_st, cl_btn_dk_sp, cl_btn_dk_rs,
         s.cl_dk_list, s.cl_txt_cmd, cl_btn_run_one, cl_btn_run_all, s.cl_txt_output,
+        cl_btn_wol, cl_btn_lock,
     ]);
 }
 
@@ -1756,30 +1844,47 @@ unsafe fn layout_controls(s: &AppState) {
     MoveWindow(p4[15], cx + cw - 160, 42, 160, 160, 1); // theme combo
 
     // Startup & System Tray section
-    MoveWindow(p4[16], cx, 74, cw, 20, 1); // header
-    MoveWindow(p4[1], cx, 98, 330, 24, 1); // run_at_startup
-    MoveWindow(p4[17], cx + 340, 98, cw - 340, 24, 1); // start_minimized_on_boot
-    MoveWindow(p4[18], cx + 16, 124, cw - 16, 20, 1); // registry status text
-    MoveWindow(p4[19], cx, 148, 305, 24, 1); // close_to_tray
-    MoveWindow(p4[20], cx + 312, 148, 250, 24, 1); // min_to_tray
-    MoveWindow(p4[21], cx + 568, 148, (cw - 568).max(180), 24, 1); // tray_notify
+    MoveWindow(p4[16], cx, 72, cw, 20, 1); // header
+    MoveWindow(p4[1], cx, 94, 330, 22, 1); // run_at_startup
+    MoveWindow(p4[17], cx + 340, 94, cw - 340, 22, 1); // start_minimized_on_boot
+    MoveWindow(p4[18], cx + 16, 118, cw - 16, 18, 1); // registry status text
+    MoveWindow(p4[19], cx, 139, 305, 22, 1); // close_to_tray
+    MoveWindow(p4[20], cx + 312, 139, 250, 22, 1); // min_to_tray
+    MoveWindow(p4[21], cx + 568, 139, (cw - 568).max(160), 22, 1); // tray_notify
 
     // Auto-start distros section
-    MoveWindow(p4[2], cx, 186, cw - 160, 20, 1);
-    MoveWindow(p4[3], cx + cw - 150, 182, 150, 26, 1);
-    MoveWindow(p4[4], cx, 214, cw, 108, 1);
+    MoveWindow(p4[2], cx, 169, cw - 160, 20, 1);
+    MoveWindow(p4[3], cx + cw - 150, 165, 150, 26, 1);
+    MoveWindow(p4[4], cx, 195, cw, 78, 1);
 
-    // Auto cache cleanup section
-    MoveWindow(p4[5], cx, 332, cw, 20, 1);
-    MoveWindow(p4[6], cx, 356, 240, 24, 1);
-    MoveWindow(p4[7], cx, 386, 210, 22, 1);
-    MoveWindow(p4[8], cx + 216, 383, 70, 25, 1);
-    MoveWindow(p4[9], cx + 310, 386, 150, 22, 1);
-    MoveWindow(p4[10], cx + 464, 383, 70, 25, 1);
+    // Auto cache cleanup section (compact 1-row)
+    MoveWindow(p4[5], cx, 281, cw, 20, 1);
+    MoveWindow(p4[6], cx, 303, 185, 24, 1);
+    MoveWindow(p4[7], cx + 194, 306, 108, 20, 1);
+    MoveWindow(p4[8], cx + 304, 303, 52, 24, 1);
+    MoveWindow(p4[9], cx + 372, 306, 98, 20, 1);
+    MoveWindow(p4[10], cx + 472, 303, 52, 24, 1);
+
+    // Server Ops, Alerts (Discord/Telegram Webhook) & Scheduled Auto-Backup
+    MoveWindow(p4[23], cx, 336, cw, 20, 1); // ops header
+    MoveWindow(p4[24], cx, 359, 204, 24, 1); // keep awake
+    MoveWindow(p4[25], cx + 210, 362, 118, 20, 1); // low disk lbl
+    MoveWindow(p4[26], cx + 330, 359, 44, 24, 1); // low disk edit
+    MoveWindow(p4[27], cx + 382, 362, 42, 20, 1); // webhook lbl
+    MoveWindow(p4[28], cx + 426, 359, (cw - 520).max(90), 24, 1); // webhook edit
+    MoveWindow(p4[29], cx + cw - 88, 358, 88, 26, 1); // webhook test btn
+
+    MoveWindow(p4[30], cx, 389, 112, 24, 1); // autobackup chk
+    MoveWindow(p4[31], cx + 116, 392, 70, 20, 1); // hours lbl
+    MoveWindow(p4[32], cx + 188, 389, 40, 24, 1); // hours edit
+    MoveWindow(p4[33], cx + 236, 392, 38, 20, 1); // keep lbl
+    MoveWindow(p4[34], cx + 276, 389, 36, 24, 1); // keep edit
+    MoveWindow(p4[35], cx + 320, 389, (cw - 398).max(80), 24, 1); // dir edit
+    MoveWindow(p4[36], cx + cw - 72, 388, 72, 26, 1); // dir browse btn
 
     // Automation logs
     MoveWindow(p4[12], cx, 422, cw, 20, 1);
-    MoveWindow(p4[13], cx, 446, cw, (ch - 450).max(90), 1);
+    MoveWindow(p4[13], cx, 444, cw, (ch - 448).max(80), 1);
 
     // === Layout Page 5: Docker Services ===
     let p5 = &s.page_controls[5];
@@ -1887,11 +1992,12 @@ unsafe fn layout_controls(s: &AppState) {
     MoveWindow(p7[18], tl_rx, 170, tl_rw, 92, 1); // conf edit
 
     // Bottom: Quick Command Runner
-    MoveWindow(p7[19], cx, 274, cw - 330, 20, 1); // hdr3
-    MoveWindow(p7[20], cx + cw - 320, 270, 62, 26, 1); // df -h
-    MoveWindow(p7[21], cx + cw - 252, 270, 68, 26, 1); // free -h
-    MoveWindow(p7[22], cx + cw - 178, 270, 82, 26, 1); // ports
-    MoveWindow(p7[23], cx + cw - 90, 270, 90, 26, 1); // apt update
+    MoveWindow(p7[19], cx, 274, cw - 406, 20, 1); // hdr3
+    MoveWindow(p7[20], cx + cw - 398, 270, 58, 26, 1); // df -h
+    MoveWindow(p7[21], cx + cw - 334, 270, 64, 26, 1); // free -h
+    MoveWindow(p7[22], cx + cw - 264, 270, 76, 26, 1); // ports
+    MoveWindow(p7[23], cx + cw - 182, 270, 86, 26, 1); // apt update
+    MoveWindow(p7[28], cx + cw - 90, 270, 90, 26, 1); // USB list (usbipd)
 
     MoveWindow(p7[24], cx, 304, cw - 180, 26, 1); // cmd input
     MoveWindow(p7[25], cx + cw - 172, 305, 80, 24, 1); // root chk
@@ -1973,7 +2079,9 @@ unsafe fn layout_controls(s: &AppState) {
     MoveWindow(p10[21], cx, 194, cw, node_h, 1); // node listview
 
     let sec3_y = 204 + node_h;
-    MoveWindow(p10[22], cx, sec3_y, cw, 20, 1); // hdr3
+    MoveWindow(p10[22], cx, sec3_y, cw - 172, 20, 1); // hdr3
+    MoveWindow(p10[39], cx + cw - 166, sec3_y - 3, 80, 24, 1); // WoL
+    MoveWindow(p10[40], cx + cw - 82, sec3_y - 3, 82, 24, 1); // Remote PC Lock
 
     let act_y = sec3_y + 24;
     MoveWindow(p10[23], cx, act_y, 124, 180, 1); // distro combo
@@ -2610,6 +2718,10 @@ unsafe fn drain_ui_events(s: &mut AppState) {
                                 node.name = snap.hostname.clone();
                                 names_changed = true;
                             }
+                            if !snap.mac_address.is_empty() && node.mac_address != snap.mac_address {
+                                node.mac_address = snap.mac_address.clone();
+                                names_changed = true;
+                            }
                         }
                     }
                     s.cluster_snapshots.insert(id, res);
@@ -3207,6 +3319,45 @@ unsafe fn handle_command(s: &mut AppState, id: usize, code: u32) {
         ID_SET_SAVE => {
             save_settings_from_ui(s);
         }
+        ID_SET_KEEP_AWAKE => {
+            let enabled = SendMessageW(s.set_chk_keep_awake, BM_GETCHECK, 0, 0) != 0;
+            set_keep_awake(enabled);
+            let mut cur = s.settings.current();
+            cur.keep_awake_enabled = enabled;
+            let _ = s.settings.save(cur);
+            set_status(
+                s,
+                if enabled {
+                    "절전 모드 방지(Keep-Awake)를 활성화했습니다.".to_string()
+                } else {
+                    "절전 모드 방지(Keep-Awake)를 해제했습니다.".to_string()
+                },
+            );
+        }
+        ID_SET_WEBHOOK_TEST => {
+            let url = get_edit_text(s.set_txt_webhook).trim().to_string();
+            if url.is_empty() {
+                set_status(s, "Discord 또는 Telegram 웹훅 URL을 먼저 입력하세요.".to_string());
+                return;
+            }
+            set_status(s, "테스트 웹훅 알림 전송 중...".to_string());
+            let hwnd_val = s.hwnd as usize;
+            let ev_q = s.events.clone();
+            std::thread::spawn(move || {
+                let (ok, msg) = send_webhook_alert(
+                    &url,
+                    "WSL Manager 테스트 알림",
+                    "Discord / Telegram 웹훅 알림이 정상적으로 연동되었습니다!",
+                );
+                let out = if ok { format!("웹훅 테스트 성공: {}", msg) } else { format!("웹훅 테스트 실패: {}", msg) };
+                push_ui_event(hwnd_val, &ev_q, UiEvent::AutomationLog(out));
+            });
+        }
+        ID_SET_AB_BROWSE => {
+            if let Some(dir) = browse_folder_dialog(s.hwnd, "예약 자동 백업(.tar)을 저장할 폴더 선택") {
+                SetWindowTextW(s.set_txt_ab_dir, to_wide(&dir).as_ptr());
+            }
+        }
         ID_SET_RUN_AUTOSTART => {
             save_settings_from_ui(s);
             let hwnd_val = s.hwnd as usize;
@@ -3782,6 +3933,27 @@ unsafe fn handle_command(s: &mut AppState, id: usize, code: u32) {
             SetWindowTextW(s.tl_txt_cmd, to_wide("apt-get update && apt list --upgradable 2>/dev/null").as_ptr());
             spawn_run_tool_cmd(s, "apt-get update && apt list --upgradable 2>/dev/null".to_string(), true);
         }
+        ID_TL_PRESET_USB => {
+            set_status(s, "Windows USB 장치 목록 조회 중 (usbipd list)...".to_string());
+            let hwnd_val = s.hwnd as usize;
+            let ev_q = s.events.clone();
+            std::thread::spawn(move || {
+                let text = match list_usb_devices() {
+                    Ok(list) if list.is_empty() => "연결 가능한 USB 장치가 없습니다.".to_string(),
+                    Ok(list) => {
+                        let mut lines = vec!["=== Windows USB 장치 목록 (usbipd-win) ===".to_string()];
+                        for u in list {
+                            lines.push(format!("{}  |  {}  |  {}  [{}]", u.busid, u.vid_pid, u.device, u.state));
+                        }
+                        lines.push("".to_string());
+                        lines.push("※ 웹 대시보드 [USB (usbipd)] 탭에서 원클릭 WSL 연결/해제가 가능합니다.".to_string());
+                        lines.join("\r\n")
+                    }
+                    Err(e) => e,
+                };
+                push_ui_event(hwnd_val, &ev_q, UiEvent::ToolOutput("USB 장치 조회 완료".to_string(), text));
+            });
+        }
         ID_TL_CMD_RUN => {
             let cmd = get_edit_text(s.tl_txt_cmd).trim().to_string();
             let as_root = SendMessageW(s.tl_chk_root, BM_GETCHECK, 0, 0) != 0;
@@ -4084,6 +4256,32 @@ unsafe fn handle_command(s: &mut AppState, id: usize, code: u32) {
         ID_CL_DK_RESTART => spawn_cluster_docker_action(s, "restart"),
         ID_CL_CMD_RUN_ONE => spawn_cluster_exec(s, false),
         ID_CL_CMD_RUN_ALL => spawn_cluster_exec(s, true),
+        ID_CL_WOL => {
+            let Some(node) = selected_cluster_node(s) else {
+                set_status(s, "WoL로 켤 원격 PC를 목록에서 선택하세요.".to_string());
+                return;
+            };
+            match send_wol_magic_packet(&node.mac_address) {
+                Ok(msg) => set_status(s, format!("[{}] {}", node.name, msg)),
+                Err(e) => set_status(s, format!("[{}] WoL 실패: {} (온라인 상태에서 1회 새로고침하면 MAC이 자동 저장됩니다)", node.name, e)),
+            }
+        }
+        ID_CL_LOCK_PC => {
+            let Some(node) = selected_cluster_node(s) else {
+                set_status(s, "화면을 잠글 원격 PC를 선택하세요.".to_string());
+                return;
+            };
+            set_status(s, format!("[{}] 원격 PC 화면 잠금 요청 중...", node.name));
+            let hwnd_val = s.hwnd as usize;
+            let ev_q = s.events.clone();
+            std::thread::spawn(move || {
+                let msg = match send_node_power_action(&node, "lock") {
+                    Ok(r) => format!("[{}] {}", node.name, r.message),
+                    Err(e) => format!("[{}] 원격 잠금 실패: {}", node.name, e),
+                };
+                push_ui_event(hwnd_val, &ev_q, UiEvent::Status(msg));
+            });
+        }
         _ => {}
     }
 }
@@ -5063,6 +5261,14 @@ unsafe fn load_settings_into_ui(s: &AppState) {
     SetWindowTextW(s.set_txt_threshold, to_wide(&cur.memory_threshold_percent.to_string()).as_ptr());
     SetWindowTextW(s.set_txt_interval, to_wide(&cur.cleanup_interval_minutes.to_string()).as_ptr());
 
+    SendMessageW(s.set_chk_keep_awake, BM_SETCHECK, if cur.keep_awake_enabled { 1 } else { 0 }, 0);
+    SetWindowTextW(s.set_txt_low_disk, to_wide(&cur.low_disk_warn_gb.to_string()).as_ptr());
+    SetWindowTextW(s.set_txt_webhook, to_wide(&cur.webhook_url).as_ptr());
+    SendMessageW(s.set_chk_autobackup, BM_SETCHECK, if cur.auto_backup_enabled { 1 } else { 0 }, 0);
+    SetWindowTextW(s.set_txt_ab_hours, to_wide(&cur.auto_backup_interval_hours.to_string()).as_ptr());
+    SetWindowTextW(s.set_txt_ab_keep, to_wide(&cur.auto_backup_keep_count.to_string()).as_ptr());
+    SetWindowTextW(s.set_txt_ab_dir, to_wide(&cur.auto_backup_dir).as_ptr());
+
     SendMessageW(s.set_log_list, LB_RESETCONTENT, 0, 0);
     for l in s.automation.logs_snapshot() {
         SendMessageW(s.set_log_list, LB_INSERTSTRING, usize::MAX, to_wide(&l).as_ptr() as LPARAM);
@@ -5135,6 +5341,27 @@ unsafe fn save_settings_from_ui(s: &mut AppState) {
         .parse::<u32>()
         .unwrap_or(30)
         .clamp(1, 1440);
+
+    cur.keep_awake_enabled = SendMessageW(s.set_chk_keep_awake, BM_GETCHECK, 0, 0) != 0;
+    set_keep_awake(cur.keep_awake_enabled);
+    cur.low_disk_warn_gb = get_edit_text(s.set_txt_low_disk)
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(15)
+        .clamp(0, 500);
+    cur.webhook_url = get_edit_text(s.set_txt_webhook).trim().to_string();
+    cur.auto_backup_enabled = SendMessageW(s.set_chk_autobackup, BM_GETCHECK, 0, 0) != 0;
+    cur.auto_backup_interval_hours = get_edit_text(s.set_txt_ab_hours)
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(24)
+        .clamp(1, 720);
+    cur.auto_backup_keep_count = get_edit_text(s.set_txt_ab_keep)
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(3)
+        .clamp(1, 30);
+    cur.auto_backup_dir = get_edit_text(s.set_txt_ab_dir).trim().to_string();
 
     let count = SendMessageW(s.set_distro_list, LVM_GETITEMCOUNT, 0, 0) as usize;
     let mut selected = Vec::new();

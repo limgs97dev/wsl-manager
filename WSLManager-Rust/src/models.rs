@@ -170,6 +170,22 @@ pub struct AppSettings {
     pub cluster_agent_port: u16,
     #[serde(default)]
     pub cluster_agent_token: String,
+    #[serde(default)]
+    pub keep_awake_enabled: bool,
+    #[serde(default = "default_low_disk_gb")]
+    pub low_disk_warn_gb: u32,
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub auto_backup_enabled: bool,
+    #[serde(default)]
+    pub auto_backup_distro: String,
+    #[serde(default)]
+    pub auto_backup_dir: String,
+    #[serde(default = "default_backup_hours")]
+    pub auto_backup_interval_hours: u32,
+    #[serde(default = "default_backup_keep")]
+    pub auto_backup_keep_count: u32,
 }
 
 impl Default for AppSettings {
@@ -194,6 +210,14 @@ impl Default for AppSettings {
             cluster_agent_enabled: false,
             cluster_agent_port: default_cluster_port(),
             cluster_agent_token: String::new(),
+            keep_awake_enabled: false,
+            low_disk_warn_gb: default_low_disk_gb(),
+            webhook_url: String::new(),
+            auto_backup_enabled: false,
+            auto_backup_distro: String::new(),
+            auto_backup_dir: String::new(),
+            auto_backup_interval_hours: default_backup_hours(),
+            auto_backup_keep_count: default_backup_keep(),
         }
     }
 }
@@ -208,6 +232,8 @@ pub struct ClusterNode {
     #[serde(default = "default_cluster_port")]
     pub port: u16,
     pub token: String,
+    #[serde(default)]
+    pub mac_address: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +362,9 @@ fn default_port() -> u16 { 8080 }
 fn default_ssh_port() -> u16 { 22 }
 fn default_ssh_host_port() -> u16 { 2222 }
 fn default_cluster_port() -> u16 { 19480 }
+fn default_low_disk_gb() -> u32 { 10 }
+fn default_backup_hours() -> u32 { 168 }
+fn default_backup_keep() -> u32 { 3 }
 fn default_true() -> bool { true }
 fn default_threshold() -> u32 { 80 }
 fn default_interval() -> u32 { 30 }

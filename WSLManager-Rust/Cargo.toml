@@ -1,6 +1,6 @@
 [package]
 name = "wsl-manager"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Ultra-lightweight native Rust Windows WSL2, Docker & SSH/SFTP Manager"
 

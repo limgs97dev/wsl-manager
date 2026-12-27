@@ -6,34 +6,38 @@ use std::ptr::{null, null_mut};
 use jpeg_encoder::{ColorType, Encoder};
 use qrcode::{Color, QrCode};
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetDIBits, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    DT_CENTER, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors, FillRect, GetDC, GetDIBits,
+    ReleaseDC, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC, HMONITOR, PAINTSTRUCT, SRCCOPY,
+    TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT,
-    VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME,
+    VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    BS_PUSHBUTTON, GWLP_USERDATA, IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    BS_PUSHBUTTON, GWLP_USERDATA, IDC_ARROW, MSG, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 use crate::remote_access::{quick_tailscale_ip, RemoteAccessService};
 use crate::win32_util::{
-    apply_dark_titlebar, apply_square_corners, copy_text_to_clipboard, open_url_in_browser, to_wide,
+    apply_dark_titlebar, apply_square_corners, copy_text_to_clipboard, get_clipboard_text,
+    open_url_in_browser, to_wide,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -58,6 +62,95 @@ pub struct RemoteInputEvent {
     pub code: String,
     #[serde(default)]
     pub text: String,
+    /// Monitor selection: "0", "1", ..., or "ALL"
+    #[serde(default)]
+    pub monitor: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub id: String,
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+unsafe extern "system" fn enum_mon_proc(
+    _hmon: HMONITOR,
+    _hdc: HDC,
+    lprect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    if !lprect.is_null() && lparam != 0 {
+        let list = &mut *(lparam as *mut Vec<RECT>);
+        list.push(*lprect);
+    }
+    1
+}
+
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    let mut rects: Vec<RECT> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(enum_mon_proc),
+            &mut rects as *mut Vec<RECT> as LPARAM,
+        );
+    }
+    let mut out = Vec::new();
+    for (i, r) in rects.iter().enumerate() {
+        let w = (r.right - r.left).max(1);
+        let h = (r.bottom - r.top).max(1);
+        let prim = if r.left == 0 && r.top == 0 { " (주)" } else { "" };
+        out.push(MonitorInfo {
+            id: i.to_string(),
+            label: format!("모니터 {}{} ({}×{})", i + 1, prim, w, h),
+            x: r.left,
+            y: r.top,
+            width: w,
+            height: h,
+        });
+    }
+    if out.len() > 1 {
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+        out.push(MonitorInfo {
+            id: "ALL".to_string(),
+            label: format!("전체 모니터 ({}×{})", vw, vh),
+            x: vx,
+            y: vy,
+            width: vw,
+            height: vh,
+        });
+    }
+    out
+}
+
+fn resolve_monitor_rect(monitor_id: &str) -> (i32, i32, i32, i32) {
+    let mons = list_monitors();
+    if !monitor_id.is_empty() {
+        if let Some(m) = mons.iter().find(|m| m.id.eq_ignore_ascii_case(monitor_id)) {
+            return (m.x, m.y, m.width, m.height);
+        }
+    }
+    if let Some(first) = mons.first() {
+        return (first.x, first.y, first.width, first.height);
+    }
+    unsafe { (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
+pub fn get_system_clipboard_text() -> String {
+    get_clipboard_text(null_mut()).unwrap_or_default()
+}
+
+pub fn set_system_clipboard_text(text: &str) -> bool {
+    copy_text_to_clipboard(null_mut(), text)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,15 +162,22 @@ pub struct TailRemoteStatus {
     pub url: String,
 }
 
-/// Captures the primary desktop monitor via Win32 GDI BitBlt and encodes as JPEG.
-/// Zero persistent buffers — allocates per frame and releases immediately.
 pub fn capture_screen_jpeg(quality: u8, scale_pct: u8) -> Result<(u32, u32, Vec<u8>), String> {
+    capture_screen_jpeg_for_monitor(quality, scale_pct, "")
+}
+
+/// Captures a specific monitor (or full virtual desktop when monitor_id == "ALL") via Win32 GDI BitBlt.
+/// Zero persistent buffers — allocates per frame and releases immediately.
+pub fn capture_screen_jpeg_for_monitor(
+    quality: u8,
+    scale_pct: u8,
+    monitor_id: &str,
+) -> Result<(u32, u32, Vec<u8>), String> {
     let q = quality.clamp(25, 92);
     let scale = scale_pct.clamp(30, 100);
 
     unsafe {
-        let src_w = GetSystemMetrics(SM_CXSCREEN);
-        let src_h = GetSystemMetrics(SM_CYSCREEN);
+        let (src_x, src_y, src_w, src_h) = resolve_monitor_rect(monitor_id);
         if src_w <= 0 || src_h <= 0 {
             return Err("화면 해상도를 읽을 수 없습니다.".to_string());
         }
@@ -96,7 +196,7 @@ pub fn capture_screen_jpeg(quality: u8, scale_pct: u8) -> Result<(u32, u32, Vec<
         }
 
         let old = SelectObject(hdc_mem, hbmp);
-        let ok = BitBlt(hdc_mem, 0, 0, src_w, src_h, hdc_screen, 0, 0, SRCCOPY);
+        let ok = BitBlt(hdc_mem, 0, 0, src_w, src_h, hdc_screen, src_x, src_y, SRCCOPY);
 
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
@@ -172,9 +272,10 @@ pub fn capture_screen_jpeg(quality: u8, scale_pct: u8) -> Result<(u32, u32, Vec<
 }
 
 pub fn inject_remote_input(ev: &RemoteInputEvent) -> Result<(), String> {
+    let mon = ev.monitor.as_str();
     match ev.kind.as_str() {
         "move" => {
-            send_mouse(ev.x, ev.y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
+            send_mouse_mon(ev.x, ev.y, mon, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0);
         }
         "mousedown" => {
             let flag = match ev.button {
@@ -182,7 +283,7 @@ pub fn inject_remote_input(ev: &RemoteInputEvent) -> Result<(), String> {
                 1 => MOUSEEVENTF_MIDDLEDOWN,
                 _ => MOUSEEVENTF_LEFTDOWN,
             };
-            send_mouse(ev.x, ev.y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flag, 0);
+            send_mouse_mon(ev.x, ev.y, mon, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flag, 0);
         }
         "mouseup" => {
             let flag = match ev.button {
@@ -190,7 +291,7 @@ pub fn inject_remote_input(ev: &RemoteInputEvent) -> Result<(), String> {
                 1 => MOUSEEVENTF_MIDDLEUP,
                 _ => MOUSEEVENTF_LEFTUP,
             };
-            send_mouse(ev.x, ev.y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flag, 0);
+            send_mouse_mon(ev.x, ev.y, mon, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flag, 0);
         }
         "click" => {
             let (down, up) = match ev.button {
@@ -198,18 +299,18 @@ pub fn inject_remote_input(ev: &RemoteInputEvent) -> Result<(), String> {
                 1 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
                 _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
             };
-            send_mouse(ev.x, ev.y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | down, 0);
-            send_mouse(ev.x, ev.y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | up, 0);
+            send_mouse_mon(ev.x, ev.y, mon, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | down, 0);
+            send_mouse_mon(ev.x, ev.y, mon, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | up, 0);
         }
         "dblclick" => {
             for _ in 0..2 {
-                send_mouse(ev.x, ev.y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN, 0);
-                send_mouse(ev.x, ev.y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP, 0);
+                send_mouse_mon(ev.x, ev.y, mon, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN, 0);
+                send_mouse_mon(ev.x, ev.y, mon, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP, 0);
             }
         }
         "wheel" => {
             let delta = (-ev.delta_y).clamp(-600, 600);
-            send_mouse(ev.x, ev.y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_WHEEL, delta as u32);
+            send_mouse_mon(ev.x, ev.y, mon, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_WHEEL, delta as u32);
         }
         "keydown" => {
             if let Some(vk) = map_browser_key_to_vk(&ev.key, &ev.code) {
@@ -249,9 +350,18 @@ pub fn inject_remote_input(ev: &RemoteInputEvent) -> Result<(), String> {
     Ok(())
 }
 
-fn send_mouse(norm_x: f64, norm_y: f64, flags: u32, mouse_data: u32) {
-    let ax = (norm_x.clamp(0.0, 1.0) * 65535.0).round() as i32;
-    let ay = (norm_y.clamp(0.0, 1.0) * 65535.0).round() as i32;
+fn send_mouse_mon(norm_x: f64, norm_y: f64, monitor_id: &str, flags: u32, mouse_data: u32) {
+    let (mx, my, mw, mh) = resolve_monitor_rect(monitor_id);
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as f64;
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as f64;
+
+    let abs_px = mx as f64 + norm_x.clamp(0.0, 1.0) * (mw.max(1) as f64);
+    let abs_py = my as f64 + norm_y.clamp(0.0, 1.0) * (mh.max(1) as f64);
+    let ax = (((abs_px - vx as f64) / vw).clamp(0.0, 1.0) * 65535.0).round() as i32;
+    let ay = (((abs_py - vy as f64) / vh).clamp(0.0, 1.0) * 65535.0).round() as i32;
+
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -259,7 +369,7 @@ fn send_mouse(norm_x: f64, norm_y: f64, flags: u32, mouse_data: u32) {
                 dx: ax,
                 dy: ay,
                 mouseData: mouse_data,
-                dwFlags: flags,
+                dwFlags: flags | MOUSEEVENTF_VIRTUALDESK,
                 time: 0,
                 dwExtraInfo: 0,
             },

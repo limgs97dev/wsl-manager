@@ -15,8 +15,14 @@ use crate::power_tools::{
 };
 use crate::remote_access::RemoteAccessService;
 use crate::remote_screen::{
-    capture_screen_jpeg, inject_remote_input, inspect_tailremote, launch_or_open_tailremote,
+    capture_screen_jpeg_for_monitor, get_system_clipboard_text, inject_remote_input,
+    inspect_tailremote, launch_or_open_tailremote, list_monitors, set_system_clipboard_text,
     RemoteInputEvent,
+};
+use crate::server_ops::{
+    create_directory_safe, delete_path_safe, detect_primary_mac, execute_power_action,
+    list_directory_entries, list_file_roots, list_usb_devices, sanitize_filename,
+    send_wol_magic_packet, set_keep_awake, usb_device_action,
 };
 use crate::settings::SettingsService;
 use crate::win32_util::get_drive_free_and_total;
@@ -84,6 +90,7 @@ pub fn parse_pairing_code(raw: &str) -> Result<ClusterNode, String> {
         host,
         port,
         token,
+        mac_address: String::new(),
     })
 }
 
@@ -128,6 +135,10 @@ pub struct NodeStatusSnapshot {
     pub distros: Vec<RemoteDistroInfo>,
     pub docker_running: usize,
     pub docker_total: usize,
+    #[serde(default)]
+    pub mac_address: String,
+    #[serde(default)]
+    pub keep_awake: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,6 +222,7 @@ struct ClusterNodeWebItem {
     name: String,
     host: String,
     port: u16,
+    mac_address: String,
     online: bool,
     error: String,
     snapshot: Option<NodeStatusSnapshot>,
@@ -236,6 +248,54 @@ struct ClusterExecReq {
 struct ClusterInputReq {
     node_id: String,
     event: RemoteInputEvent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileMkdirReq {
+    dir: String,
+    name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileDeleteReq {
+    path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClipboardReq {
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PowerReq {
+    action: String,
+    #[serde(default)]
+    enable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WolReq {
+    mac: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClusterPowerReq {
+    node_id: String,
+    action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsbActionReq {
+    action: String,
+    #[serde(default)]
+    busid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -476,6 +536,8 @@ impl ClusterAgent {
             distros: remote_distros,
             docker_running,
             docker_total,
+            mac_address: detect_primary_mac(),
+            keep_awake: s.keep_awake_enabled,
         }
     }
 }
@@ -492,10 +554,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn handle_http_connection(agent: ClusterAgent, mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
-    let Some((method, path, auth_header, body)) = read_http_request(&mut stream) else {
+    let Some((method, path, auth_header, content_len, leftover)) = read_http_headers(&mut stream) else {
         return;
     };
 
@@ -520,6 +582,25 @@ fn handle_http_connection(agent: ClusterAgent, mut stream: TcpStream) {
         });
         return;
     }
+
+    // Streaming file upload handled before reading body into RAM (up to 512 MB, 64 KB buffer!)
+    if method == "POST" && path.starts_with("/api/files/upload") {
+        handle_streaming_file_upload(&mut stream, &path, content_len, &leftover);
+        return;
+    }
+
+    // Regular JSON API body (max 512 KB)
+    let body = match read_remaining_body(&mut stream, content_len, leftover, 512 * 1024) {
+        Some(b) => b,
+        None => {
+            write_http_json(&mut stream, "413 Payload Too Large", &RemoteApiResult {
+                success: false,
+                message: "요청 본문이 너무 큽니다.".to_string(),
+                output: String::new(),
+            });
+            return;
+        }
+    };
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/api/status") => {
@@ -724,24 +805,33 @@ fn handle_http_connection(agent: ClusterAgent, mut stream: TcpStream) {
             });
         }
         ("GET", "/api/cluster/statuses") => {
-            let nodes = agent.settings.get_cluster_nodes();
+            let mut nodes = agent.settings.get_cluster_nodes();
             let mut handles = Vec::new();
-            for n in nodes {
+            for n in nodes.clone() {
                 handles.push(std::thread::spawn(move || match fetch_node_status(&n) {
-                    Ok(snap) => ClusterNodeWebItem {
-                        id: n.id,
-                        name: n.name,
-                        host: n.host,
-                        port: n.port,
-                        online: true,
-                        error: String::new(),
-                        snapshot: Some(snap),
-                    },
+                    Ok(snap) => {
+                        let mac = if !snap.mac_address.is_empty() {
+                            snap.mac_address.clone()
+                        } else {
+                            n.mac_address.clone()
+                        };
+                        ClusterNodeWebItem {
+                            id: n.id,
+                            name: n.name,
+                            host: n.host,
+                            port: n.port,
+                            mac_address: mac,
+                            online: true,
+                            error: String::new(),
+                            snapshot: Some(snap),
+                        }
+                    }
                     Err(e) => ClusterNodeWebItem {
                         id: n.id,
                         name: n.name,
                         host: n.host,
                         port: n.port,
+                        mac_address: n.mac_address,
                         online: false,
                         error: e,
                         snapshot: None,
@@ -749,10 +839,22 @@ fn handle_http_connection(agent: ClusterAgent, mut stream: TcpStream) {
                 }));
             }
             let mut out = Vec::new();
+            let mut mac_updated = false;
             for h in handles {
                 if let Ok(item) = h.join() {
+                    if !item.mac_address.is_empty() {
+                        if let Some(node) = nodes.iter_mut().find(|n| n.id == item.id) {
+                            if node.mac_address != item.mac_address {
+                                node.mac_address = item.mac_address.clone();
+                                mac_updated = true;
+                            }
+                        }
+                    }
                     out.push(item);
                 }
+            }
+            if mac_updated {
+                let _ = agent.settings.save_cluster_nodes(nodes);
             }
             write_http_json(&mut stream, "200 OK", &out);
         }
@@ -807,6 +909,10 @@ fn handle_http_connection(agent: ClusterAgent, mut stream: TcpStream) {
                 output: sections.join("\n\n"),
             });
         }
+        ("GET", "/api/screen/monitors") => {
+            let mons = list_monitors();
+            write_http_json(&mut stream, "200 OK", &mons);
+        }
         ("GET", p) if p.starts_with("/api/screen/frame") => {
             let q: u8 = extract_query_param(p, "q")
                 .and_then(|v| v.parse().ok())
@@ -814,7 +920,8 @@ fn handle_http_connection(agent: ClusterAgent, mut stream: TcpStream) {
             let scale: u8 = extract_query_param(p, "scale")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(75);
-            match capture_screen_jpeg(q, scale) {
+            let mon = extract_query_param(p, "mon").unwrap_or_default();
+            match capture_screen_jpeg_for_monitor(q, scale, &mon) {
                 Ok((w, h, jpeg)) => write_http_jpeg(&mut stream, w, h, &jpeg),
                 Err(err) => write_http_json(&mut stream, "500 Internal Server Error", &RemoteApiResult {
                     success: false,
@@ -855,6 +962,7 @@ fn handle_http_connection(agent: ClusterAgent, mut stream: TcpStream) {
             let node_id = extract_query_param(p, "nodeId").unwrap_or_default();
             let q = extract_query_param(p, "q").unwrap_or_else(|| "60".to_string());
             let scale = extract_query_param(p, "scale").unwrap_or_else(|| "75".to_string());
+            let mon = extract_query_param(p, "mon").unwrap_or_default();
             let Some(node) = agent.settings.get_cluster_nodes().into_iter().find(|n| n.id == node_id) else {
                 write_http_json(&mut stream, "404 Not Found", &RemoteApiResult {
                     success: false,
@@ -863,9 +971,37 @@ fn handle_http_connection(agent: ClusterAgent, mut stream: TcpStream) {
                 });
                 return;
             };
-            let remote_path = format!("/api/screen/frame?q={}&scale={}", q, scale);
+            let remote_path = format!("/api/screen/frame?q={}&scale={}&mon={}", q, scale, mon);
             match http_call_bytes(&node, "GET", &remote_path, None, 6) {
                 Ok(jpeg) => write_http_jpeg(&mut stream, 0, 0, &jpeg),
+                Err(err) => write_http_json(&mut stream, "502 Bad Gateway", &RemoteApiResult {
+                    success: false,
+                    message: err,
+                    output: String::new(),
+                }),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/cluster/monitors") => {
+            let node_id = extract_query_param(p, "nodeId").unwrap_or_default();
+            let Some(node) = agent.settings.get_cluster_nodes().into_iter().find(|n| n.id == node_id) else {
+                write_http_json(&mut stream, "404 Not Found", &RemoteApiResult {
+                    success: false,
+                    message: "대상 클러스터 PC를 찾을 수 없습니다.".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            match http_call(&node, "GET", "/api/screen/monitors", None, 4) {
+                Ok(resp) => {
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp.len(),
+                            resp
+                        )
+                        .as_bytes(),
+                    );
+                }
                 Err(err) => write_http_json(&mut stream, "502 Bad Gateway", &RemoteApiResult {
                     success: false,
                     message: err,
@@ -904,6 +1040,247 @@ fn handle_http_connection(agent: ClusterAgent, mut stream: TcpStream) {
                 }),
             }
         }
+        // -------- WEB FILE EXPLORER --------
+        ("GET", "/api/files/roots") => {
+            let roots = list_file_roots(&agent.wsl_cli);
+            write_http_json(&mut stream, "200 OK", &roots);
+        }
+        ("GET", p) if p.starts_with("/api/files/list") => {
+            let dir = extract_query_param(p, "path").unwrap_or_default();
+            match list_directory_entries(&dir) {
+                Ok(payload) => write_http_json(&mut stream, "200 OK", &payload),
+                Err(err) => write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: err,
+                    output: String::new(),
+                }),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/files/download") => {
+            let file_path = extract_query_param(p, "path").unwrap_or_default();
+            stream_file_download(&mut stream, &file_path);
+        }
+        ("POST", "/api/files/mkdir") => {
+            let Ok(req) = serde_json::from_str::<FileMkdirReq>(&body) else {
+                write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: "잘못된 폴더 생성 요청".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            match create_directory_safe(&req.dir, &req.name) {
+                Ok(msg) => write_http_json(&mut stream, "200 OK", &RemoteApiResult {
+                    success: true,
+                    message: msg,
+                    output: String::new(),
+                }),
+                Err(err) => write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: err,
+                    output: String::new(),
+                }),
+            }
+        }
+        ("POST", "/api/files/delete") => {
+            let Ok(req) = serde_json::from_str::<FileDeleteReq>(&body) else {
+                write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: "잘못된 삭제 요청".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            match delete_path_safe(&req.path) {
+                Ok(msg) => write_http_json(&mut stream, "200 OK", &RemoteApiResult {
+                    success: true,
+                    message: msg,
+                    output: String::new(),
+                }),
+                Err(err) => write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: err,
+                    output: String::new(),
+                }),
+            }
+        }
+        // -------- CLIPBOARD SYNC --------
+        ("GET", "/api/clipboard") => {
+            let txt = get_system_clipboard_text();
+            write_http_json(&mut stream, "200 OK", &ClipboardReq { text: txt });
+        }
+        ("POST", "/api/clipboard") => {
+            let Ok(req) = serde_json::from_str::<ClipboardReq>(&body) else {
+                write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: "잘못된 클립보드 요청".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            let ok = set_system_clipboard_text(&req.text);
+            write_http_json(&mut stream, "200 OK", &RemoteApiResult {
+                success: ok,
+                message: if ok { "PC 클립보드에 복사했습니다.".to_string() } else { "클립보드 쓰기 실패".to_string() },
+                output: String::new(),
+            });
+        }
+        // -------- LIVE LOG TAIL (DOCKER & SYSTEMD) --------
+        ("GET", p) if p.starts_with("/api/logs/tail") => {
+            let kind = extract_query_param(p, "kind").unwrap_or_else(|| "docker".to_string());
+            let distro = resolve_distro_param(&agent, p);
+            let target = extract_query_param(p, "target").unwrap_or_default();
+            let lines: u32 = extract_query_param(p, "lines")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(100)
+                .clamp(10, 500);
+            let safe_target = target.replace(['\'', '"', ';', '&', '|', '`', '$'], "");
+            let cmd = if kind == "systemd" {
+                format!("journalctl -u '{}' -n {} --no-pager", safe_target, lines)
+            } else {
+                format!("docker logs --tail {} '{}' 2>&1", lines, safe_target)
+            };
+            let (ok, output) = agent.wsl_cli.run_distro_command(&distro, &cmd, true);
+            write_http_json(&mut stream, "200 OK", &RemoteApiResult {
+                success: ok,
+                message: format!("{} 로그 ({}줄)", safe_target, lines),
+                output,
+            });
+        }
+        // -------- POWER, KEEP-AWAKE & WOL --------
+        ("POST", "/api/power") => {
+            let Ok(req) = serde_json::from_str::<PowerReq>(&body) else {
+                write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: "잘못된 전원 요청".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            let (ok, msg) = if req.action == "keep_awake" {
+                set_keep_awake(req.enable);
+                let mut cur = agent.settings.current();
+                cur.keep_awake_enabled = req.enable;
+                let _ = agent.settings.save(cur);
+                (
+                    true,
+                    if req.enable {
+                        "절전 모드 방지(Keep-Awake)를 켰습니다.".to_string()
+                    } else {
+                        "절전 모드 방지(Keep-Awake)를 껐습니다.".to_string()
+                    },
+                )
+            } else {
+                execute_power_action(&req.action)
+            };
+            write_http_json(&mut stream, "200 OK", &RemoteApiResult {
+                success: ok,
+                message: msg,
+                output: String::new(),
+            });
+        }
+        ("POST", "/api/cluster/wol") => {
+            let Ok(req) = serde_json::from_str::<WolReq>(&body) else {
+                write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: "잘못된 WoL 요청".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            match send_wol_magic_packet(&req.mac) {
+                Ok(msg) => write_http_json(&mut stream, "200 OK", &RemoteApiResult {
+                    success: true,
+                    message: msg,
+                    output: String::new(),
+                }),
+                Err(err) => write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: err,
+                    output: String::new(),
+                }),
+            }
+        }
+        ("POST", "/api/cluster/power") => {
+            let Ok(req) = serde_json::from_str::<ClusterPowerReq>(&body) else {
+                write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: "잘못된 클러스터 전원 요청".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            let Some(node) = agent.settings.get_cluster_nodes().into_iter().find(|n| n.id == req.node_id) else {
+                write_http_json(&mut stream, "404 Not Found", &RemoteApiResult {
+                    success: false,
+                    message: "대상 PC를 찾을 수 없습니다.".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            if req.action == "wol" {
+                match send_wol_magic_packet(&node.mac_address) {
+                    Ok(msg) => write_http_json(&mut stream, "200 OK", &RemoteApiResult {
+                        success: true,
+                        message: format!("[{}] {}", node.name, msg),
+                        output: String::new(),
+                    }),
+                    Err(err) => write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                        success: false,
+                        message: format!("[{}] {}", node.name, err),
+                        output: String::new(),
+                    }),
+                }
+            } else {
+                let pjson = serde_json::to_string(&PowerReq {
+                    action: req.action,
+                    enable: false,
+                })
+                .unwrap_or_default();
+                match http_call(&node, "POST", "/api/power", Some(&pjson), 6) {
+                    Ok(resp) => {
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                resp.len(),
+                                resp
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    Err(err) => write_http_json(&mut stream, "502 Bad Gateway", &RemoteApiResult {
+                        success: false,
+                        message: err,
+                        output: String::new(),
+                    }),
+                }
+            }
+        }
+        // -------- USB PASSTHROUGH (usbipd-win) --------
+        ("GET", "/api/usb/list") => match list_usb_devices() {
+            Ok(list) => write_http_json(&mut stream, "200 OK", &list),
+            Err(err) => write_http_json(&mut stream, "500 Internal Server Error", &RemoteApiResult {
+                success: false,
+                message: err,
+                output: String::new(),
+            }),
+        },
+        ("POST", "/api/usb/action") => {
+            let Ok(req) = serde_json::from_str::<UsbActionReq>(&body) else {
+                write_http_json(&mut stream, "400 Bad Request", &RemoteApiResult {
+                    success: false,
+                    message: "잘못된 USB 요청".to_string(),
+                    output: String::new(),
+                });
+                return;
+            };
+            let (ok, msg) = usb_device_action(&req.action, &req.busid);
+            write_http_json(&mut stream, "200 OK", &RemoteApiResult {
+                success: ok,
+                message: msg,
+                output: String::new(),
+            });
+        }
         _ => {
             write_http_json(&mut stream, "404 Not Found", &RemoteApiResult {
                 success: false,
@@ -914,43 +1291,27 @@ fn handle_http_connection(agent: ClusterAgent, mut stream: TcpStream) {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String, String)> {
+fn read_http_headers(stream: &mut TcpStream) -> Option<(String, String, String, usize, Vec<u8>)> {
     let mut raw = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
-    let mut header_end = None;
-    let mut content_len = 0usize;
+    let header_end;
 
     loop {
         let n = stream.read(&mut tmp).ok()?;
         if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&tmp[..n]);
-        if raw.len() > 256 * 1024 {
             return None;
         }
-        if header_end.is_none() {
-            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                header_end = Some(pos + 4);
-                let hdr_str = String::from_utf8_lossy(&raw[..pos]);
-                for line in hdr_str.lines() {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-            }
+        raw.extend_from_slice(&tmp[..n]);
+        if raw.len() > 64 * 1024 {
+            return None;
         }
-        if let Some(he) = header_end {
-            if raw.len() >= he + content_len {
-                break;
-            }
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
         }
     }
 
-    let he = header_end?;
-    let hdr_text = String::from_utf8_lossy(&raw[..he - 4]).to_string();
+    let hdr_text = String::from_utf8_lossy(&raw[..header_end - 4]).to_string();
     let mut lines = hdr_text.lines();
     let req_line = lines.next()?;
     let mut parts = req_line.split_whitespace();
@@ -958,16 +1319,188 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String, 
     let path = parts.next()?.to_string();
 
     let mut auth = String::new();
+    let mut content_len = 0usize;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("authorization") {
                 auth = v.trim().to_string();
+            } else if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
             }
         }
     }
-    let body_end = (he + content_len).min(raw.len());
-    let body = String::from_utf8_lossy(&raw[he..body_end]).to_string();
-    Some((method, path, auth, body))
+    let leftover = raw[header_end..].to_vec();
+    Some((method, path, auth, content_len, leftover))
+}
+
+fn read_remaining_body(
+    stream: &mut TcpStream,
+    content_len: usize,
+    mut buf: Vec<u8>,
+    max_bytes: usize,
+) -> Option<String> {
+    if content_len > max_bytes {
+        return None;
+    }
+    let mut tmp = [0u8; 4096];
+    while buf.len() < content_len {
+        let want = (content_len - buf.len()).min(tmp.len());
+        let n = stream.read(&mut tmp[..want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    buf.truncate(content_len);
+    Some(String::from_utf8_lossy(&buf).to_string())
+}
+
+fn handle_streaming_file_upload(
+    stream: &mut TcpStream,
+    path: &str,
+    content_len: usize,
+    leftover: &[u8],
+) {
+    const MAX_UPLOAD: usize = 512 * 1024 * 1024; // 512 MB streaming cap
+    if content_len > MAX_UPLOAD {
+        write_http_json(stream, "413 Payload Too Large", &RemoteApiResult {
+            success: false,
+            message: "파일 크기는 최대 512 MB까지 업로드할 수 있습니다.".to_string(),
+            output: String::new(),
+        });
+        return;
+    }
+    let dir = extract_query_param(path, "dir").unwrap_or_default();
+    let name_raw = extract_query_param(path, "name").unwrap_or_default();
+    let clean_name = match sanitize_filename(&name_raw) {
+        Ok(n) => n,
+        Err(e) => {
+            write_http_json(stream, "400 Bad Request", &RemoteApiResult {
+                success: false,
+                message: e,
+                output: String::new(),
+            });
+            return;
+        }
+    };
+    let dest = std::path::Path::new(dir.trim()).join(&clean_name);
+    let mut file = match std::fs::File::create(&dest) {
+        Ok(f) => f,
+        Err(e) => {
+            write_http_json(stream, "500 Internal Server Error", &RemoteApiResult {
+                success: false,
+                message: format!("파일 저장 위치 열기 실패 ({}): {}", dest.to_string_lossy(), e),
+                output: String::new(),
+            });
+            return;
+        }
+    };
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let mut written = 0usize;
+    let init_take = leftover.len().min(content_len);
+    if init_take > 0 {
+        if let Err(e) = file.write_all(&leftover[..init_take]) {
+            write_http_json(stream, "500 Internal Server Error", &RemoteApiResult {
+                success: false,
+                message: format!("쓰기 오류: {}", e),
+                output: String::new(),
+            });
+            return;
+        }
+        written += init_take;
+    }
+
+    let mut chunk = vec![0u8; 64 * 1024];
+    while written < content_len {
+        let want = (content_len - written).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(e) = file.write_all(&chunk[..n]) {
+                    write_http_json(stream, "500 Internal Server Error", &RemoteApiResult {
+                        success: false,
+                        message: format!("파일 기록 오류: {}", e),
+                        output: String::new(),
+                    });
+                    return;
+                }
+                written += n;
+            }
+            Err(e) => {
+                write_http_json(stream, "500 Internal Server Error", &RemoteApiResult {
+                    success: false,
+                    message: format!("업로드 수신 중단: {}", e),
+                    output: String::new(),
+                });
+                return;
+            }
+        }
+    }
+    let _ = file.flush();
+    write_http_json(stream, "200 OK", &RemoteApiResult {
+        success: true,
+        message: format!(
+            "업로드 완료: {} ({})",
+            clean_name,
+            crate::models::format_bytes(written as u64)
+        ),
+        output: String::new(),
+    });
+}
+
+fn stream_file_download(stream: &mut TcpStream, file_path: &str) {
+    let p = std::path::Path::new(file_path.trim());
+    let Ok(meta) = std::fs::metadata(p) else {
+        write_http_json(stream, "404 Not Found", &RemoteApiResult {
+            success: false,
+            message: "파일을 찾을 수 없습니다.".to_string(),
+            output: String::new(),
+        });
+        return;
+    };
+    if meta.is_dir() {
+        write_http_json(stream, "400 Bad Request", &RemoteApiResult {
+            success: false,
+            message: "폴더는 직접 다운로드할 수 없습니다.".to_string(),
+            output: String::new(),
+        });
+        return;
+    }
+    let Ok(mut file) = std::fs::File::open(p) else {
+        write_http_json(stream, "403 Forbidden", &RemoteApiResult {
+            success: false,
+            message: "파일 읽기 권한이 없습니다.".to_string(),
+            output: String::new(),
+        });
+        return;
+    };
+
+    let fname = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download.bin")
+        .replace('"', "_");
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        meta.len(),
+        fname
+    );
+    if stream.write_all(hdr.as_bytes()).is_err() {
+        return;
+    }
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if stream.write_all(&chunk[..n]).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = stream.flush();
 }
 
 fn resolve_distro_param(agent: &ClusterAgent, path: &str) -> String {
@@ -1154,6 +1687,19 @@ pub fn send_node_exec(
     serde_json::from_str::<RemoteApiResult>(&body).map_err(|e| format!("응답 파싱 오류: {}", e))
 }
 
+pub fn send_node_power_action(
+    node: &ClusterNode,
+    action: &str,
+) -> Result<RemoteApiResult, String> {
+    let req = PowerReq {
+        action: action.to_string(),
+        enable: false,
+    };
+    let json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    let body = http_call(node, "POST", "/api/power", Some(&json), 8)?;
+    serde_json::from_str::<RemoteApiResult>(&body).map_err(|e| format!("응답 파싱 오류: {}", e))
+}
+
 fn http_call_bytes(
     node: &ClusterNode,
     method: &str,
@@ -1297,6 +1843,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: test_port,
             token: "wrongtoken1234567890".into(),
+            mac_address: String::new(),
         };
         let bad_res = fetch_node_status(&bad_node);
         assert!(bad_res.is_err());
@@ -1308,6 +1855,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: test_port,
             token,
+            mac_address: String::new(),
         };
         let snap = fetch_node_status(&good_node).expect("valid token should succeed");
         assert!(!snap.hostname.is_empty());
@@ -1326,6 +1874,62 @@ mod tests {
             .expect("screen capture should return jpeg");
         assert!(jpeg.len() > 500, "jpeg too small: {}", jpeg.len());
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "valid JPEG SOI header");
+
+        // Verify monitors list returns at least 1 monitor
+        let mons_json = http_call(&good_node, "GET", "/api/screen/monitors", None, 4)
+            .expect("monitors endpoint");
+        assert!(mons_json.contains("ALL") || mons_json.contains("모니터"));
+
+        // Verify File Explorer roots + streaming upload + download + delete roundtrip
+        let roots_json = http_call(&good_node, "GET", "/api/files/roots", None, 4)
+            .expect("file roots endpoint");
+        assert!(roots_json.contains("C:\\\\"));
+
+        let tmp_dir = std::env::temp_dir().to_string_lossy().to_string();
+        let test_fname = "wslm_test_upload_roundtrip.txt";
+        let payload = b"WSLManager v2.2 streaming upload roundtrip ok!";
+        let upload_path = format!(
+            "/api/files/upload?dir={}&name={}",
+            tmp_dir.replace('\\', "%5C").replace(':', "%3A").replace(' ', "%20"),
+            test_fname
+        );
+        let mut up_stream = TcpStream::connect(("127.0.0.1", test_port)).unwrap();
+        let up_req = format!(
+            "POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            upload_path,
+            good_node.token,
+            payload.len()
+        );
+        up_stream.write_all(up_req.as_bytes()).unwrap();
+        up_stream.write_all(payload).unwrap();
+        up_stream.flush().unwrap();
+        let mut up_resp = String::new();
+        up_stream.read_to_string(&mut up_resp).unwrap();
+        assert!(up_resp.contains("200 OK"), "upload failed: {}", up_resp);
+
+        let full_tmp_file = std::path::Path::new(&tmp_dir).join(test_fname);
+        let dl_path = format!(
+            "/api/files/download?path={}",
+            full_tmp_file
+                .to_string_lossy()
+                .replace('\\', "%5C")
+                .replace(':', "%3A")
+                .replace(' ', "%20")
+        );
+        let dl_bytes = http_call_bytes(&good_node, "GET", &dl_path, None, 4).expect("download ok");
+        assert_eq!(dl_bytes, payload);
+
+        let del_body = serde_json::to_string(&FileDeleteReq {
+            path: full_tmp_file.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        let del_resp = http_call(&good_node, "POST", "/api/files/delete", Some(&del_body), 4)
+            .expect("delete ok");
+        assert!(del_resp.contains("삭제 완료"));
+        assert!(!full_tmp_file.exists());
+
+        // Verify WoL validation rejects bad MAC
+        assert!(send_wol_magic_packet("INVALID-MAC").is_err());
 
         let _ = agent.stop(false);
     }

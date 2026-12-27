@@ -9,6 +9,7 @@ mod port_forward;
 mod power_tools;
 mod remote_access;
 mod remote_screen;
+mod server_ops;
 mod settings;
 mod ui;
 mod win32_util;

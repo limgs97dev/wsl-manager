@@ -67,7 +67,7 @@
     background: var(--subtle); color: var(--text); border-color: var(--border);
     box-shadow: inset 2px 0 0 var(--accent);
   }
-  main { max-width: 1240px; margin: 0 auto; padding: 18px 20px 60px; }
+  main { max-width: 1260px; margin: 0 auto; padding: 18px 20px 60px; }
 
   /* Controls */
   input, select, textarea {
@@ -108,6 +108,7 @@
   th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
   tr:last-child td { border-bottom: none; }
+  tr.click-row:hover { background: var(--card-hover); cursor: pointer; }
   .table-wrap { overflow-x: auto; }
 
   .pill {
@@ -118,6 +119,30 @@
   .pill-err { background: var(--red-soft); color: var(--red); }
   .pill-accent { background: var(--accent-soft); color: var(--accent); }
 
+  /* File Explorer Dropzone */
+  .chip-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .chip {
+    background: var(--surface); border: 1px solid var(--border); color: var(--text);
+    padding: 5px 10px; border-radius: 999px; font-size: 12px; cursor: pointer;
+  }
+  .chip.wsl { border-color: rgba(217,119,87,0.45); color: var(--accent); }
+  .chip:hover { background: var(--subtle); }
+  .dropzone {
+    border: 1.5px dashed var(--border); border-radius: 8px; padding: 14px 16px;
+    background: var(--surface); text-align: center; color: var(--muted);
+    margin-bottom: 12px; transition: border-color .15s, background .15s;
+  }
+  .dropzone.dragover {
+    border-color: var(--accent); background: var(--accent-soft); color: var(--text);
+  }
+  .prog-track {
+    width: 100%; height: 6px; background: var(--subtle); border-radius: 4px;
+    overflow: hidden; margin-top: 8px;
+  }
+  .prog-fill {
+    height: 100%; width: 0%; background: var(--accent); transition: width .12s;
+  }
+
   pre.terminal {
     background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
     padding: 12px; margin: 10px 0 0; font-family: var(--mono); font-size: 12px;
@@ -125,7 +150,7 @@
     color: #ece7dc;
   }
   #toast {
-    position: fixed; right: 18px; bottom: 18px; z-index: 99; max-width: 420px;
+    position: fixed; right: 18px; bottom: 18px; z-index: 99; max-width: 440px;
     background: var(--card); border: 1px solid var(--accent); border-radius: 8px;
     padding: 10px 14px; box-shadow: 0 8px 24px rgba(0,0,0,0.4); font-size: 12.5px;
   }
@@ -141,10 +166,10 @@
     </div>
     <p style="color:var(--muted); margin:12px 0 18px; font-size:12.5px;">
       WSL Manager의 <strong>멀티 PC 관리</strong> 탭에서 확인한 보안 토큰을 입력하거나
-      <strong>웹 접속 링크</strong>로 접속하세요.
+      <strong>웹 접속 링크 / QR 코드</strong>로 접속하세요.
     </p>
     <div style="display:flex; flex-direction:column; gap:10px;">
-      <input id="tokenInput" type="password" class="mono" placeholder="보안 토큰 (Bearer Token)" autocomplete="off" />
+      <input id="tokenInput" type="password" class="mono" placeholder="보안 토큰 (Bearer Token)" autocomplete="off" onkeydown="if(event.key==='Enter') doLogin()" />
       <button class="btn-accent" onclick="doLogin()">대시보드 연결</button>
       <div id="loginErr" style="color:var(--red); font-size:12px;"></div>
     </div>
@@ -169,10 +194,12 @@
 
   <nav>
     <button class="tab-btn active" data-tab="overview" onclick="switchTab('overview')">대시보드 · WSL</button>
-    <button class="tab-btn" data-tab="desktop" onclick="switchTab('desktop')">원격 화면 (Desktop)</button>
+    <button class="tab-btn" data-tab="files" onclick="switchTab('files')">파일 탐색기</button>
+    <button class="tab-btn" data-tab="desktop" onclick="switchTab('desktop')">원격 화면</button>
     <button class="tab-btn" data-tab="docker" onclick="switchTab('docker')">Docker</button>
     <button class="tab-btn" data-tab="ports" onclick="switchTab('ports')">열린 포트 · Kill</button>
     <button class="tab-btn" data-tab="services" onclick="switchTab('services')">systemd 서비스</button>
+    <button class="tab-btn" data-tab="usb" onclick="switchTab('usb')">USB (usbipd)</button>
     <button class="tab-btn" data-tab="exec" onclick="switchTab('exec')">원격 명령</button>
     <button class="tab-btn" data-tab="cluster" onclick="switchTab('cluster')">멀티 PC 클러스터</button>
   </nav>
@@ -207,6 +234,20 @@
 
       <div class="card">
         <div class="card-hdr">
+          <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> PC 전원 &amp; 무인 서버 운영</div>
+          <div class="row-actions">
+            <button id="btnKeepAwake" onclick="toggleKeepAwake()">절전 방지: OFF</button>
+            <button onclick="localPower('lock')">화면 잠금</button>
+            <button class="btn-amber" onclick="if(confirm('이 Windows PC를 5초 후 재부팅하시겠습니까?')) localPower('reboot')">PC 재부팅</button>
+            <button class="btn-red" onclick="if(confirm('이 Windows PC를 5초 후 종료하시겠습니까?')) localPower('shutdown')">PC 종료</button>
+            <button onclick="localPower('cancel_shutdown')">종료 취소</button>
+          </div>
+        </div>
+        <div class="mono" style="font-size:11.5px; color:var(--muted);" id="hostMetaInfo">MAC: 확인 중 · SSH: -</div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
           <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> 설치된 WSL 배포판</div>
           <span class="mono" style="color:var(--muted); font-size:11.5px;" id="sshHint"></span>
         </div>
@@ -221,17 +262,59 @@
       </div>
     </section>
 
+    <!-- TAB: WEB FILE EXPLORER -->
+    <section id="tab-files" class="hidden">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> 웹 파일 탐색기 (Windows 드라이브 · WSL 리눅스 파일시스템 통합)</div>
+          <div class="row-actions">
+            <button onclick="loadFileRoots()">루트 새로고침</button>
+            <button onclick="fileGoParent()">↑ 상위 폴더</button>
+            <button onclick="fileCreateFolder()">+ 새 폴더</button>
+            <button class="btn-accent" onclick="document.getElementById('fileUploadInput').click()">↑ 파일 업로드</button>
+            <input id="fileUploadInput" type="file" multiple class="hidden" onchange="uploadFileList(this.files); this.value='';" />
+          </div>
+        </div>
+
+        <div id="fileRootChips" class="chip-bar"></div>
+
+        <div style="display:flex; gap:8px; margin-bottom:12px;">
+          <input id="filePathInput" class="mono" style="flex:1;" placeholder="경로 입력 (예: C:\Users 또는 \\wsl.localhost\Ubuntu\home)" onkeydown="if(event.key==='Enter') browseDir(this.value)" />
+          <button onclick="browseDir(document.getElementById('filePathInput').value)">이동</button>
+          <button onclick="browseDir(CUR_DIR)">새로고침</button>
+        </div>
+
+        <div id="fileDropzone" class="dropzone" onclick="document.getElementById('fileUploadInput').click()">
+          <strong>여기로 파일을 드래그 &amp; 드롭</strong>하거나 클릭하여 현재 폴더로 스트리밍 업로드 (최대 512 MB · RAM 증가 없음)
+          <div id="uploadStatus" class="mono" style="font-size:11.5px; margin-top:4px; color:var(--accent);"></div>
+          <div id="uploadProgWrap" class="prog-track hidden"><div id="uploadProgFill" class="prog-fill"></div></div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>이름</th><th>크기</th><th>수정일</th><th>작업</th></tr>
+            </thead>
+            <tbody id="fileBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <!-- TAB: REMOTE DESKTOP -->
     <section id="tab-desktop" class="hidden">
       <div class="card">
         <div class="card-hdr">
           <div class="card-title">
             <span class="mono" style="color:var(--accent)">&gt;_</span>
-            <span>원격 화면 제어 (내장 경량 스트리밍 · TailRemote 하이브리드)</span>
+            <span>원격 화면 제어 (멀티 모니터 · 클립보드 동기화 · TailRemote 하이브리드)</span>
           </div>
           <div class="row-actions">
             <select id="rdTarget" onchange="onRdTargetChange()">
               <option value="LOCAL">이 PC (로컬)</option>
+            </select>
+            <select id="rdMonitor" onchange="onRdMonitorChange()">
+              <option value="">기본 모니터</option>
             </select>
             <select id="rdFps">
               <option value="200">5 FPS</option>
@@ -254,9 +337,14 @@
           </div>
         </div>
 
+        <div class="row-actions" style="margin-bottom:8px;">
+          <input id="rdTextInput" class="mono" style="flex:1; min-width:180px;" placeholder="한글/영문 텍스트 입력 후 전송 또는 PC 클립보드 동기화" onkeydown="if(event.key==='Enter') sendRemoteText()" />
+          <button class="btn-accent" onclick="sendRemoteText()">텍스트 입력</button>
+          <button onclick="pushClipboardToPc()">PC 클립보드로 보내기</button>
+          <button onclick="pullClipboardFromPc()">PC 클립보드 가져오기</button>
+        </div>
+
         <div class="row-actions" style="margin-bottom:10px;">
-          <input id="rdTextInput" class="mono" style="flex:1; min-width:180px;" placeholder="한글/영문 텍스트 입력 후 전송 (모바일 키보드 추천)" onkeydown="if(event.key==='Enter') sendRemoteText()" />
-          <button class="btn-accent" onclick="sendRemoteText()">텍스트 전송</button>
           <button onclick="sendShortcut('enter')">Enter</button>
           <button onclick="sendShortcut('esc')">Esc</button>
           <button onclick="sendShortcut('win')">Win</button>
@@ -273,7 +361,7 @@
         <div id="rdViewport" tabindex="0" style="position:relative; background:#0d0c0b; border:1px solid var(--border); border-radius:6px; overflow:hidden; min-height:280px; display:flex; align-items:center; justify-content:center; outline:none;">
           <img id="rdImg" draggable="false" style="width:100%; height:auto; display:none; cursor:crosshair; user-select:none; -webkit-user-drag:none;" />
           <div id="rdPlaceholder" style="color:var(--muted); padding:60px 20px; text-align:center;">
-            <strong>[스트림 시작]</strong>을 누르면 이 PC 화면이 실시간 표시됩니다.<br/>
+            <strong>[스트림 시작]</strong>을 누르면 선택한 모니터 화면이 실시간 표시됩니다.<br/>
             화면을 클릭하면 마우스/키보드 입력이 즉시 전달되며, 60~120 FPS 고프레임이 필요하면 <strong>[TailRemote]</strong> 버튼을 누르세요.
           </div>
         </div>
@@ -296,6 +384,20 @@
             <tbody id="dockerBody"></tbody>
           </table>
         </div>
+      </div>
+
+      <div id="dockerLogCard" class="card hidden">
+        <div class="card-hdr">
+          <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> <span id="dockerLogTitle">컨테이너 실시간 로그</span></div>
+          <div class="row-actions">
+            <label style="font-size:12px; color:var(--muted); cursor:pointer;">
+              <input type="checkbox" id="dockerLogAuto" checked onchange="toggleLogPolling('docker')" /> 2초 자동 갱신
+            </label>
+            <button onclick="fetchLiveLog('docker')">지금 갱신</button>
+            <button onclick="closeLiveLog('docker')">닫기</button>
+          </div>
+        </div>
+        <pre class="terminal" id="dockerLogPre">불러오는 중...</pre>
       </div>
     </section>
 
@@ -336,6 +438,42 @@
               <tr><th>서비스 유닛</th><th>상태</th><th>설명</th><th>제어</th></tr>
             </thead>
             <tbody id="svcBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="svcLogCard" class="card hidden">
+        <div class="card-hdr">
+          <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> <span id="svcLogTitle">journalctl 실시간 로그</span></div>
+          <div class="row-actions">
+            <label style="font-size:12px; color:var(--muted); cursor:pointer;">
+              <input type="checkbox" id="svcLogAuto" checked onchange="toggleLogPolling('systemd')" /> 2초 자동 갱신
+            </label>
+            <button onclick="fetchLiveLog('systemd')">지금 갱신</button>
+            <button onclick="closeLiveLog('systemd')">닫기</button>
+          </div>
+        </div>
+        <pre class="terminal" id="svcLogPre">불러오는 중...</pre>
+      </div>
+    </section>
+
+    <!-- TAB: USB PASSTHROUGH -->
+    <section id="tab-usb" class="hidden">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title"><span class="mono" style="color:var(--accent)">&gt;_</span> USB 장치 WSL 연결 (usbipd-win)</div>
+          <div class="row-actions">
+            <button onclick="loadUsb()">USB 목록 새로고침</button>
+            <button class="btn-green" onclick="usbAction('install','')">usbipd-win 원클릭 설치</button>
+          </div>
+        </div>
+        <div id="usbErr" style="color:var(--amber); font-size:12px; margin-bottom:8px;"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>BUSID</th><th>VID:PID</th><th>장치 이름</th><th>상태</th><th>제어</th></tr>
+            </thead>
+            <tbody id="usbBody"></tbody>
           </table>
         </div>
       </div>
@@ -384,7 +522,9 @@
           </table>
         </div>
         <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:14px;">
-          <input id="clusterCmd" class="mono" style="flex:1; min-width:220px;" value="hostname && uptime" />
+          <input id="wolMacInput" class="mono" style="width:220px;" placeholder="수동 WoL MAC (예: AA:BB:CC:DD:EE:FF)" />
+          <button class="btn-green" onclick="sendManualWol()">매직 패킷(WoL) 전송</button>
+          <input id="clusterCmd" class="mono" style="flex:1; min-width:200px;" value="hostname && uptime" />
           <button class="btn-accent" onclick="clusterBroadcastExec()">전체 PC 동시 명령 실행</button>
         </div>
         <pre class="terminal hidden" id="clusterOut"></pre>
@@ -401,6 +541,14 @@ let CUR_TAB = "overview";
 let LAST_SNAP = null;
 let ALL_SVCS = [];
 let POLL_TIMER = null;
+
+// File Explorer state
+let CUR_DIR = "";
+let PARENT_DIR = "";
+
+// Live Log state
+let LOG_TARGET = { docker: "", systemd: "" };
+let LOG_TIMER = { docker: null, systemd: null };
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
@@ -455,6 +603,9 @@ async function doLogin(silentToken) {
 
 function logout() {
   clearInterval(POLL_TIMER);
+  stopDesktopStream();
+  closeLiveLog("docker");
+  closeLiveLog("systemd");
   TOKEN = "";
   localStorage.removeItem("wslm_web_token");
   document.getElementById("appView").classList.add("hidden");
@@ -470,15 +621,20 @@ function startPolling() {
 
 function switchTab(tab) {
   if (CUR_TAB === "desktop" && tab !== "desktop") stopDesktopStream();
+  if (CUR_TAB === "docker" && tab !== "docker") clearInterval(LOG_TIMER.docker);
+  if (CUR_TAB === "services" && tab !== "services") clearInterval(LOG_TIMER.systemd);
+
   CUR_TAB = tab;
   document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll("main > section").forEach(s => s.classList.add("hidden"));
   document.getElementById("tab-" + tab).classList.remove("hidden");
   if (tab === "overview") loadOverview();
+  if (tab === "files") initFilesTab();
   if (tab === "desktop") prepareDesktopTab();
   if (tab === "docker") loadDocker();
   if (tab === "ports") loadPorts();
   if (tab === "services") loadServices();
+  if (tab === "usb") loadUsb();
   if (tab === "cluster") loadCluster();
 }
 
@@ -490,9 +646,11 @@ function onDistroChange() {
 
 async function refreshAll() {
   await loadOverview();
+  if (CUR_TAB === "files" && CUR_DIR) await browseDir(CUR_DIR);
   if (CUR_TAB === "docker") await loadDocker();
   if (CUR_TAB === "ports") await loadPorts();
   if (CUR_TAB === "services") await loadServices();
+  if (CUR_TAB === "usb") await loadUsb();
   if (CUR_TAB === "cluster") await loadCluster();
   toast("상태를 새로고침했습니다.");
 }
@@ -520,9 +678,15 @@ function renderOverview(s) {
   document.getElementById("kpiWsl").textContent = `${running}/${(s.distros || []).length}`;
   document.getElementById("kpiDkSub").textContent = `Docker ${s.dockerRunning}/${s.dockerTotal}`;
 
+  const kaBtn = document.getElementById("btnKeepAwake");
+  kaBtn.textContent = s.keepAwake ? "절전 방지: ON ●" : "절전 방지: OFF";
+  kaBtn.className = s.keepAwake ? "btn-green" : "";
+
   const sshHost = s.tailscaleIp || s.lanIp;
   const sshUser = s.sshUser || "ubuntu";
-  document.getElementById("sshHint").textContent = `ssh ${sshUser}@${sshHost} -p ${s.sshPort || 2222}`;
+  const sshCmd = `ssh ${sshUser}@${sshHost} -p ${s.sshPort || 2222}`;
+  document.getElementById("sshHint").textContent = sshCmd;
+  document.getElementById("hostMetaInfo").textContent = `MAC: ${s.macAddress || "-"}  ·  LAN: ${s.lanIp}  ·  ${sshCmd}`;
 
   const sel = document.getElementById("distroSelect");
   const prev = sel.value;
@@ -539,6 +703,7 @@ function renderOverview(s) {
       <td class="mono">${esc(d.internalIp || "-")}</td>
       <td class="mono">${Number(d.vhdxGb).toFixed(1)} GB</td>
       <td class="row-actions">
+        <button onclick="openWslFiles('${esc(d.name)}')">파일 탐색</button>
         ${d.isRunning
           ? `<button class="btn-amber" onclick="wslAction('drop_cache','${esc(d.name)}')">캐시정리</button>
              <button class="btn-red" onclick="wslAction('terminate','${esc(d.name)}')">종료</button>`
@@ -546,6 +711,22 @@ function renderOverview(s) {
       </td>
     </tr>
   `).join("") || `<tr><td colspan="5" style="color:var(--muted)">설치된 배포판 없음</td></tr>`;
+}
+
+async function toggleKeepAwake() {
+  const next = !(LAST_SNAP && LAST_SNAP.keepAwake);
+  try {
+    const r = await api("/api/power", "POST", { action: "keep_awake", enable: next });
+    toast(r.message);
+    await loadOverview();
+  } catch (e) { toast("오류: " + e.message); }
+}
+
+async function localPower(action) {
+  try {
+    const r = await api("/api/power", "POST", { action, enable: false });
+    toast(r.message);
+  } catch (e) { toast("오류: " + e.message); }
 }
 
 async function wslAction(action, distro) {
@@ -556,6 +737,172 @@ async function wslAction(action, distro) {
   } catch (e) { toast("오류: " + e.message); }
 }
 
+// ==================== WEB FILE EXPLORER ====================
+function openWslFiles(distro) {
+  switchTab("files");
+  browseDir(`\\\\wsl.localhost\\${distro}\\home`);
+}
+
+async function initFilesTab() {
+  await loadFileRoots();
+  if (!CUR_DIR) {
+    const firstChip = document.querySelector("#fileRootChips .chip");
+    if (firstChip) browseDir(firstChip.dataset.path);
+  } else {
+    browseDir(CUR_DIR);
+  }
+}
+
+async function loadFileRoots() {
+  try {
+    const roots = await api("/api/files/roots");
+    const bar = document.getElementById("fileRootChips");
+    bar.innerHTML = roots.map(r =>
+      `<button class="chip ${r.kind === 'wsl' ? 'wsl' : ''}" data-path="${esc(r.path)}" onclick="browseDir(this.dataset.path)">${r.kind === 'wsl' ? '🐧 ' : '📁 '}${esc(r.label)}</button>`
+    ).join("");
+  } catch (e) { toast("루트 조회 오류: " + e.message); }
+}
+
+async function browseDir(path) {
+  if (!path) return;
+  const tbody = document.getElementById("fileBody");
+  tbody.innerHTML = `<tr><td colspan="4" style="color:var(--muted)">목록 불러오는 중...</td></tr>`;
+  try {
+    const res = await api("/api/files/list?path=" + encodeURIComponent(path));
+    CUR_DIR = res.path;
+    PARENT_DIR = res.parent || "";
+    document.getElementById("filePathInput").value = CUR_DIR;
+
+    tbody.innerHTML = (res.entries || []).map(ent => `
+      <tr class="${ent.isDir ? 'click-row' : ''}" ${ent.isDir ? `onclick="browseDir('${esc(ent.path).replace(/\\/g, '\\\\')}')"` : ""}>
+        <td class="mono">${ent.isDir ? "📁 " : "📄 "}<strong>${esc(ent.name)}</strong></td>
+        <td class="mono" style="color:var(--muted)">${esc(ent.sizeText)}</td>
+        <td class="mono" style="color:var(--muted)">${esc(ent.modified)}</td>
+        <td class="row-actions" onclick="event.stopPropagation()">
+          ${ent.isDir
+            ? `<button onclick="browseDir('${esc(ent.path).replace(/\\/g, '\\\\')}')">열기</button>`
+            : `<button class="btn-green" onclick="downloadFile('${esc(ent.path).replace(/\\/g, '\\\\')}','${esc(ent.name)}')">다운로드</button>`}
+          <button class="btn-red" onclick="deleteFileEntry('${esc(ent.path).replace(/\\/g, '\\\\')}','${esc(ent.name)}')">삭제</button>
+        </td>
+      </tr>
+    `).join("") || `<tr><td colspan="4" style="color:var(--muted)">빈 폴더입니다. 파일을 드래그해서 업로드해보세요.</td></tr>`;
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="4" style="color:var(--red)">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function fileGoParent() {
+  if (PARENT_DIR) browseDir(PARENT_DIR);
+  else toast("최상위 폴더입니다.");
+}
+
+async function fileCreateFolder() {
+  if (!CUR_DIR) { toast("먼저 폴더를 선택하세요."); return; }
+  const name = prompt("새 폴더 이름을 입력하세요:");
+  if (!name || !name.trim()) return;
+  try {
+    const r = await api("/api/files/mkdir", "POST", { dir: CUR_DIR, name: name.trim() });
+    toast(r.message);
+    await browseDir(CUR_DIR);
+  } catch (e) { toast("폴더 생성 오류: " + e.message); }
+}
+
+async function deleteFileEntry(path, name) {
+  if (!confirm(`정말 '${name}' 항목을 삭제하시겠습니까?`)) return;
+  try {
+    const r = await api("/api/files/delete", "POST", { path });
+    toast(r.message);
+    await browseDir(CUR_DIR);
+  } catch (e) { toast("삭제 오류: " + e.message); }
+}
+
+async function downloadFile(path, name) {
+  try {
+    toast(`다운로드 시작: ${name}`);
+    const res = await fetch("/api/files/download?path=" + encodeURIComponent(path), {
+      headers: { "Authorization": "Bearer " + TOKEN }
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+  } catch (e) { toast("다운로드 오류: " + e.message); }
+}
+
+function uploadSingleFile(file) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const url = `/api/files/upload?dir=${encodeURIComponent(CUR_DIR)}&name=${encodeURIComponent(file.name)}`;
+    xhr.open("POST", url, true);
+    xhr.setRequestHeader("Authorization", "Bearer " + TOKEN);
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        const pct = Math.round((e.loaded / e.total) * 100);
+        document.getElementById("uploadProgFill").style.width = pct + "%";
+        document.getElementById("uploadStatus").textContent = `업로드 중: ${file.name} (${pct}%)`;
+      }
+    };
+    xhr.onload = () => {
+      try {
+        const data = JSON.parse(xhr.responseText);
+        if (xhr.status >= 200 && xhr.status < 300) resolve(data.message || "업로드 완료");
+        else reject(new Error(data.message || ("HTTP " + xhr.status)));
+      } catch {
+        if (xhr.status >= 200 && xhr.status < 300) resolve("업로드 완료");
+        else reject(new Error("HTTP " + xhr.status));
+      }
+    };
+    xhr.onerror = () => reject(new Error("네트워크 업로드 오류"));
+    xhr.send(file);
+  });
+}
+
+async function uploadFileList(fileList) {
+  if (!fileList || !fileList.length) return;
+  if (!CUR_DIR) { toast("업로드할 대상 폴더를 먼저 열어주세요."); return; }
+  const wrap = document.getElementById("uploadProgWrap");
+  const fill = document.getElementById("uploadProgFill");
+  const st = document.getElementById("uploadStatus");
+  wrap.classList.remove("hidden");
+  let okCount = 0;
+  for (const f of fileList) {
+    fill.style.width = "0%";
+    try {
+      const msg = await uploadSingleFile(f);
+      okCount++;
+      st.textContent = msg;
+    } catch (e) {
+      st.textContent = `실패 (${f.name}): ${e.message}`;
+      toast(`업로드 실패 (${f.name}): ${e.message}`);
+    }
+  }
+  setTimeout(() => { wrap.classList.add("hidden"); fill.style.width = "0%"; }, 1500);
+  if (okCount > 0) {
+    toast(`${okCount}개 파일 업로드 완료!`);
+    await browseDir(CUR_DIR);
+  }
+}
+
+(function bindDropzone() {
+  const dz = document.getElementById("fileDropzone");
+  ["dragenter", "dragover"].forEach(ev => dz.addEventListener(ev, e => {
+    e.preventDefault(); e.stopPropagation(); dz.classList.add("dragover");
+  }));
+  ["dragleave", "drop"].forEach(ev => dz.addEventListener(ev, e => {
+    e.preventDefault(); e.stopPropagation(); dz.classList.remove("dragover");
+  }));
+  dz.addEventListener("drop", e => {
+    if (e.dataTransfer && e.dataTransfer.files) uploadFileList(e.dataTransfer.files);
+  });
+})();
+
+// ==================== DOCKER & LIVE LOGS ====================
 async function loadDocker() {
   const tbody = document.getElementById("dockerBody");
   tbody.innerHTML = `<tr><td colspan="6" style="color:var(--muted)">조회 중...</td></tr>`;
@@ -569,6 +916,7 @@ async function loadDocker() {
         <td class="mono" style="color:var(--muted)">${esc(c.image)}</td>
         <td class="mono">${esc(c.ports)}</td>
         <td class="row-actions">
+          <button onclick="openLiveLog('docker','${esc(c.name)}')">로그</button>
           ${c.isRunning
             ? `<button onclick="dockerAct('${esc(c.id)}','${esc(c.name)}','${esc(c.runtime)}',${c.useRoot},'restart')">재시작</button>
                <button class="btn-red" onclick="dockerAct('${esc(c.id)}','${esc(c.name)}','${esc(c.runtime)}',${c.useRoot},'stop')">중지</button>`
@@ -589,6 +937,45 @@ async function dockerAct(id, name, runtime, useRoot, action) {
   } catch (e) { toast("오류: " + e.message); }
 }
 
+function openLiveLog(kind, target) {
+  LOG_TARGET[kind] = target;
+  const card = document.getElementById(kind === "docker" ? "dockerLogCard" : "svcLogCard");
+  const title = document.getElementById(kind === "docker" ? "dockerLogTitle" : "svcLogTitle");
+  card.classList.remove("hidden");
+  title.textContent = `${target} 실시간 로그 (${kind === "docker" ? "docker logs" : "journalctl"})`;
+  fetchLiveLog(kind);
+  toggleLogPolling(kind);
+  card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function toggleLogPolling(kind) {
+  clearInterval(LOG_TIMER[kind]);
+  const chk = document.getElementById(kind === "docker" ? "dockerLogAuto" : "svcLogAuto");
+  if (chk && chk.checked && LOG_TARGET[kind]) {
+    LOG_TIMER[kind] = setInterval(() => fetchLiveLog(kind), 2000);
+  }
+}
+
+function closeLiveLog(kind) {
+  clearInterval(LOG_TIMER[kind]);
+  LOG_TARGET[kind] = "";
+  const card = document.getElementById(kind === "docker" ? "dockerLogCard" : "svcLogCard");
+  if (card) card.classList.add("hidden");
+}
+
+async function fetchLiveLog(kind) {
+  const target = LOG_TARGET[kind];
+  if (!target) return;
+  const pre = document.getElementById(kind === "docker" ? "dockerLogPre" : "svcLogPre");
+  try {
+    const r = await api(`/api/logs/tail?kind=${kind}&distro=${encodeURIComponent(selectedDistro())}&target=${encodeURIComponent(target)}&lines=120`);
+    const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    pre.textContent = r.output || "(로그 출력 없음)";
+    if (atBottom) pre.scrollTop = pre.scrollHeight;
+  } catch (e) { pre.textContent = "로그 조회 오류: " + e.message; }
+}
+
+// ==================== PORTS & SERVICES ====================
 async function loadPorts() {
   const tbody = document.getElementById("portsBody");
   tbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted)">조회 중...</td></tr>`;
@@ -641,6 +1028,7 @@ function renderServices() {
       <td><span class="pill ${s.activeState === "active" ? "pill-ok" : (s.activeState === "failed" ? "pill-err" : "pill-off")}">${esc(s.activeState)} (${esc(s.subState)})</span></td>
       <td style="color:var(--muted)">${esc(s.description)}</td>
       <td class="row-actions">
+        <button onclick="openLiveLog('systemd','${esc(s.unit)}')">로그</button>
         <button class="btn-green" onclick="svcAct('${esc(s.unit)}','start')">시작</button>
         <button onclick="svcAct('${esc(s.unit)}','restart')">재시작</button>
         <button class="btn-red" onclick="svcAct('${esc(s.unit)}','stop')">중지</button>
@@ -657,6 +1045,43 @@ async function svcAct(unit, action) {
   } catch (e) { toast("오류: " + e.message); }
 }
 
+// ==================== USB PASSTHROUGH ====================
+async function loadUsb() {
+  const tbody = document.getElementById("usbBody");
+  const errEl = document.getElementById("usbErr");
+  errEl.textContent = "";
+  tbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted)">USB 장치 스캔 중...</td></tr>`;
+  try {
+    const list = await api("/api/usb/list");
+    tbody.innerHTML = list.map(u => {
+      const attached = (u.state || "").toLowerCase().includes("attached");
+      return `<tr>
+        <td class="mono"><strong>${esc(u.busid)}</strong></td>
+        <td class="mono" style="color:var(--muted)">${esc(u.vidPid)}</td>
+        <td>${esc(u.device)}</td>
+        <td><span class="pill ${attached ? "pill-ok" : "pill-off"}">${esc(u.state)}</span></td>
+        <td class="row-actions">
+          ${attached
+            ? `<button class="btn-red" onclick="usbAction('detach','${esc(u.busid)}')">연결 해제</button>`
+            : `<button class="btn-green" onclick="usbAction('attach','${esc(u.busid)}')">WSL 연결</button>`}
+        </td>
+      </tr>`;
+    }).join("") || `<tr><td colspan="5" style="color:var(--muted)">연결 가능한 USB 장치가 없습니다.</td></tr>`;
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted)">USB 목록을 불러오지 못했습니다.</td></tr>`;
+    errEl.textContent = e.message;
+  }
+}
+
+async function usbAction(action, busid) {
+  try {
+    const r = await api("/api/usb/action", "POST", { action, busid });
+    toast(r.message);
+    setTimeout(loadUsb, 800);
+  } catch (e) { toast("USB 제어 오류: " + e.message); }
+}
+
+// ==================== EXEC & CLUSTER ====================
 function runPreset(cmd) {
   document.getElementById("execInput").value = cmd;
   runExec();
@@ -685,7 +1110,12 @@ async function loadCluster() {
           <td><span class="pill pill-err">○ 오프라인</span></td>
           <td class="mono"><strong>${esc(n.name)}</strong></td>
           <td class="mono">${esc(n.host)}:${n.port}</td>
-          <td colspan="6" style="color:var(--muted)">${esc(n.error || "연결 불가")}</td>
+          <td colspan="5" style="color:var(--muted)">${esc(n.error || "연결 불가")} ${n.macAddress ? `(MAC: ${esc(n.macAddress)})` : ""}</td>
+          <td class="row-actions">
+            ${n.macAddress
+              ? `<button class="btn-green" onclick="clusterPower('${esc(n.id)}','wol')">WoL 켜기</button>`
+              : `<span style="color:var(--muted); font-size:11px;">MAC 미등록</span>`}
+          </td>
         </tr>`;
       }
       const s = n.snapshot;
@@ -701,7 +1131,8 @@ async function loadCluster() {
         <td class="mono">${s.dockerRunning}/${s.dockerTotal}</td>
         <td class="row-actions">
           <button class="btn-amber" onclick="clusterNodeAct('${esc(n.id)}','drop_cache_all')">캐시</button>
-          <button class="btn-red" onclick="if(confirm('${esc(n.name)} WSL 전체 종료?')) clusterNodeAct('${esc(n.id)}','shutdown')">종료</button>
+          <button onclick="clusterPower('${esc(n.id)}','lock')">잠금</button>
+          <button class="btn-red" onclick="if(confirm('${esc(n.name)} PC를 재부팅하시겠습니까?')) clusterPower('${esc(n.id)}','reboot')">재부팅</button>
         </td>
       </tr>`;
     }).join("") || `<tr><td colspan="9" style="color:var(--muted)">이 PC의 [멀티 PC 관리] 탭에 다른 PC를 먼저 등록하세요.</td></tr>`;
@@ -716,6 +1147,23 @@ async function clusterNodeAct(nodeId, action) {
     toast(r.message);
     await loadCluster();
   } catch (e) { toast("오류: " + e.message); }
+}
+
+async function clusterPower(nodeId, action) {
+  try {
+    const r = await api("/api/cluster/power", "POST", { nodeId, action });
+    toast(r.message);
+    if (action !== "wol") setTimeout(loadCluster, 1200);
+  } catch (e) { toast("전원 제어 오류: " + e.message); }
+}
+
+async function sendManualWol() {
+  const mac = document.getElementById("wolMacInput").value.trim();
+  if (!mac) { toast("MAC 주소를 입력하세요 (예: AA:BB:CC:DD:EE:FF)"); return; }
+  try {
+    const r = await api("/api/cluster/wol", "POST", { mac });
+    toast(r.message);
+  } catch (e) { toast("WoL 실패: " + e.message); }
 }
 
 async function clusterBroadcast(action) {
@@ -742,7 +1190,7 @@ async function clusterBroadcastExec() {
   } catch (e) { out.textContent = "오류: " + e.message; }
 }
 
-// ==================== REMOTE DESKTOP (HYBRID) ====================
+// ==================== REMOTE DESKTOP (MULTI-MONITOR + CLIPBOARD + HYBRID) ====================
 let RD_RUNNING = false;
 let RD_TIMER = null;
 let RD_INFLIGHT = false;
@@ -768,9 +1216,33 @@ async function prepareDesktopTab() {
       ).join("");
     if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
   } catch {}
+  await loadMonitorsForTarget();
 }
 
-function onRdTargetChange() {
+async function loadMonitorsForTarget() {
+  const target = document.getElementById("rdTarget").value;
+  const monSel = document.getElementById("rdMonitor");
+  const prev = monSel.value;
+  try {
+    const url = target === "LOCAL"
+      ? "/api/screen/monitors"
+      : "/api/cluster/monitors?nodeId=" + encodeURIComponent(target);
+    const mons = await api(url);
+    monSel.innerHTML = mons.map(m =>
+      `<option value="${esc(m.id)}">${esc(m.label)} (${m.width}x${m.height})</option>`
+    ).join("");
+    if ([...monSel.options].some(o => o.value === prev)) monSel.value = prev;
+  } catch {
+    monSel.innerHTML = `<option value="">기본 모니터</option>`;
+  }
+}
+
+async function onRdTargetChange() {
+  await loadMonitorsForTarget();
+  if (RD_RUNNING) { stopDesktopStream(); startDesktopStream(); }
+}
+
+function onRdMonitorChange() {
   if (RD_RUNNING) { stopDesktopStream(); startDesktopStream(); }
 }
 
@@ -800,12 +1272,13 @@ async function pumpDesktopFrame() {
   RD_INFLIGHT = true;
   const t0 = performance.now();
   const target = document.getElementById("rdTarget").value;
+  const mon = document.getElementById("rdMonitor").value;
   const q = document.getElementById("rdQuality").value;
   const scale = document.getElementById("rdScale").value;
   const interval = Number(document.getElementById("rdFps").value) || 100;
   const path = target === "LOCAL"
-    ? `/api/screen/frame?q=${q}&scale=${scale}&_=${Date.now()}`
-    : `/api/cluster/screen?nodeId=${encodeURIComponent(target)}&q=${q}&scale=${scale}&_=${Date.now()}`;
+    ? `/api/screen/frame?q=${q}&scale=${scale}&mon=${encodeURIComponent(mon)}&_=${Date.now()}`
+    : `/api/cluster/screen?nodeId=${encodeURIComponent(target)}&q=${q}&scale=${scale}&mon=${encodeURIComponent(mon)}&_=${Date.now()}`;
   try {
     const res = await fetch(path, { headers: { "Authorization": "Bearer " + TOKEN } });
     if (!res.ok) throw new Error("HTTP " + res.status);
@@ -828,11 +1301,13 @@ async function pumpDesktopFrame() {
 
 async function sendInputEvent(ev) {
   const target = document.getElementById("rdTarget").value;
+  const mon = document.getElementById("rdMonitor").value;
+  const payload = Object.assign({ monitor: mon }, ev);
   try {
     if (target === "LOCAL") {
-      await api("/api/screen/input", "POST", ev);
+      await api("/api/screen/input", "POST", payload);
     } else {
-      await api("/api/cluster/input", "POST", { nodeId: target, event: ev });
+      await api("/api/cluster/input", "POST", { nodeId: target, event: payload });
     }
   } catch {}
 }
@@ -900,6 +1375,31 @@ async function sendRemoteText() {
   await sendInputEvent({ kind: "text", text });
   inp.value = "";
   toast("텍스트 입력을 전송했습니다.");
+}
+
+async function pushClipboardToPc() {
+  const inp = document.getElementById("rdTextInput");
+  let text = inp.value;
+  if (!text && navigator.clipboard && navigator.clipboard.readText) {
+    try { text = await navigator.clipboard.readText(); } catch {}
+  }
+  if (!text) { toast("전송할 텍스트를 입력란에 입력하세요."); return; }
+  try {
+    const r = await api("/api/clipboard", "POST", { text });
+    toast(r.message);
+  } catch (e) { toast("클립보드 전송 실패: " + e.message); }
+}
+
+async function pullClipboardFromPc() {
+  try {
+    const r = await api("/api/clipboard");
+    const txt = r.text || "";
+    document.getElementById("rdTextInput").value = txt;
+    if (txt && navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(txt); } catch {}
+    }
+    toast(txt ? "PC 클립보드를 가져왔습니다." : "PC 클립보드가 비어 있습니다.");
+  } catch (e) { toast("클립보드 조회 실패: " + e.message); }
 }
 
 async function sendShortcut(key) {

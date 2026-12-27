@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RustDir = Join-Path $Root "WSLManager-Rust"
 $DistDir = Join-Path $Root "dist"
-$Version = "2.1.0"
+$Version = "2.2.0"
 
 $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User") + ";$env:USERPROFILE\.cargo\bin"
 
